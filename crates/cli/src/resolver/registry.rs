@@ -56,7 +56,20 @@ pub fn generate_publish_payload(
     serde_json::to_string_pretty(&index).map_err(|e| e.to_string())
 }
 
+pub fn is_valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 pub fn get_package_index(pkg_name: &str) -> Option<RegistryIndex> {
+    if !is_valid_package_name(pkg_name) {
+        return None;
+    }
     let index_file = get_index_dir().join(format!("{}.json", pkg_name));
     
     // Fetch from meridian-lang/registry using GitHub raw content API
@@ -64,7 +77,10 @@ pub fn get_package_index(pkg_name: &str) -> Option<RegistryIndex> {
         .unwrap_or_else(|_| "https://raw.githubusercontent.com/meridian-lang-org/registry/main".to_string());
     let url = format!("{}/index/{}.json", registry_base, pkg_name);
     
-    if let Ok(response) = ureq::get(&url).call() {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    if let Ok(response) = agent.get(&url).call() {
         if let Ok(content) = response.into_string() {
             if let Ok(index) = serde_json::from_str::<RegistryIndex>(&content) {
                 // Cache it locally
@@ -80,5 +96,19 @@ pub fn get_package_index(pkg_name: &str) -> Option<RegistryIndex> {
         serde_json::from_str(&content).ok()
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_valid_package_name_blocks_traversal() {
+        assert!(is_valid_package_name("meridian-core"));
+        assert!(is_valid_package_name("my_pkg_2"));
+        assert!(!is_valid_package_name("../secret"));
+        assert!(!is_valid_package_name("foo/bar"));
+        assert!(!is_valid_package_name(""));
     }
 }

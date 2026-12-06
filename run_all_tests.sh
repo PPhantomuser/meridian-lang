@@ -1,5 +1,5 @@
 #!/bin/bash
-MERID="./target/release/merid"
+MERID="./target/release/meridian"
 
 echo "=== A1 Parser ==="
 $MERID check audit_tests/a1_parser.mer 2>&1

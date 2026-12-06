@@ -68,7 +68,12 @@ impl<'a> Parser<'a> {
                 | TokenKind::Unsafe 
                 | TokenKind::Async 
                 | TokenKind::Spawn 
-                | TokenKind::Struct => {
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Trait
+                | TokenKind::Impl
+                | TokenKind::Return
+                | TokenKind::Match => {
                     return;
                 }
                 _ => {
@@ -78,12 +83,37 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_statement(&mut self) -> Option<Stmt> {
-        let mut doc_comment = None;
-        if let TokenKind::DocComment(text) = &self.current_token.kind {
-            doc_comment = Some(text.clone());
+    fn parse_doc_comments(&mut self) -> Option<String> {
+        let mut lines = Vec::new();
+        while let TokenKind::DocComment(text) = &self.current_token.kind {
+            lines.push(text.clone());
             self.advance();
         }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    fn expect_closing(&mut self, expected: TokenKind, expected_str: &str, code: &str) -> Span {
+        let span = self.current_token.span;
+        if self.current_token.kind == expected {
+            self.advance();
+        } else {
+            self.diagnostics.push(Diagnostic::new(
+                format!("Expected '{}' before end of input", expected_str),
+                code.to_string(),
+                span,
+                DiagnosticCategory::Syntax,
+                None,
+            ));
+        }
+        span
+    }
+
+    fn parse_statement(&mut self) -> Option<Stmt> {
+        let doc_comment = self.parse_doc_comments();
 
         let mut attributes = Vec::new();
         while self.current_token.kind == TokenKind::Hash {
@@ -219,10 +249,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end_span = self.current_token.span;
-        if self.current_token.kind == TokenKind::RBrace {
-            self.advance(); // consume }
-        }
+        let end_span = self.expect_closing(TokenKind::RBrace, "}", "MER0021");
 
         Some(Stmt::StructDef {
             name,
@@ -332,10 +359,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end_span = self.current_token.span;
-        if self.current_token.kind == TokenKind::RBrace {
-            self.advance(); // consume }
-        }
+        let end_span = self.expect_closing(TokenKind::RBrace, "}", "MER0021");
 
         Some(Stmt::EnumDef {
             name,
@@ -379,11 +403,7 @@ impl<'a> Parser<'a> {
 
         let mut methods = Vec::new();
         while self.current_token.kind != TokenKind::RBrace && self.current_token.kind != TokenKind::EOF {
-            let mut doc_comment = None;
-            if let TokenKind::DocComment(text) = &self.current_token.kind {
-                doc_comment = Some(text.clone());
-                self.advance();
-            }
+            let doc_comment = self.parse_doc_comments();
 
             let mut attributes = Vec::new();
             while self.current_token.kind == TokenKind::Hash {
@@ -530,10 +550,7 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let end_span = self.current_token.span;
-        if self.current_token.kind == TokenKind::RBrace {
-            self.advance();
-        }
+        let end_span = self.expect_closing(TokenKind::RBrace, "}", "MER0021");
 
         Some(Stmt::TraitDef {
             name,
@@ -583,14 +600,27 @@ impl<'a> Parser<'a> {
             self.advance(); // consume target name
         }
 
-        // Discard any type arguments for the target if present e.g. impl<T> StructName<T>
+        // Discard any type arguments for the target if present e.g. impl<T> Box<Vec<T>>
         if self.current_token.kind == TokenKind::LessThan {
             self.advance(); // consume <
-            while self.current_token.kind != TokenKind::GreaterThan && self.current_token.kind != TokenKind::EOF {
+            let mut depth = 1usize;
+            while depth > 0 && self.current_token.kind != TokenKind::EOF {
+                match self.current_token.kind {
+                    TokenKind::LessThan => depth += 1,
+                    TokenKind::GreaterThan => depth -= 1,
+                    _ => {}
+                }
                 self.advance();
             }
-            if self.current_token.kind == TokenKind::GreaterThan {
-                self.advance(); // consume >
+            if depth > 0 {
+                self.diagnostics.push(Diagnostic::new(
+                    "Expected '>' after impl target generic arguments".to_string(),
+                    "MER0061".to_string(),
+                    self.current_token.span,
+                    DiagnosticCategory::Syntax,
+                    None,
+                ));
+                return None;
             }
         }
 
@@ -608,11 +638,7 @@ impl<'a> Parser<'a> {
 
         let mut methods = Vec::new();
         while self.current_token.kind != TokenKind::RBrace && self.current_token.kind != TokenKind::EOF {
-            let mut doc_comment = None;
-            if let TokenKind::DocComment(text) = &self.current_token.kind {
-                doc_comment = Some(text.clone());
-                self.advance();
-            }
+            let doc_comment = self.parse_doc_comments();
 
             let mut attributes = Vec::new();
             while self.current_token.kind == TokenKind::Hash {
@@ -654,10 +680,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end_span = self.current_token.span;
-        if self.current_token.kind == TokenKind::RBrace {
-            self.advance(); // consume }
-        }
+        let end_span = self.expect_closing(TokenKind::RBrace, "}", "MER0021");
 
         Some(Stmt::Impl {
             trait_name,
@@ -767,10 +790,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end_span = self.current_token.span;
-        if self.current_token.kind == TokenKind::RBrace {
-            self.advance();
-        }
+        let end_span = self.expect_closing(TokenKind::RBrace, "}", "MER0021");
 
         Some(Stmt::ExternBlock {
             functions,
@@ -1173,7 +1193,10 @@ impl<'a> Parser<'a> {
         self.advance(); // consume return
 
         let mut expr = None;
-        if self.current_token.kind != TokenKind::Semicolon {
+        if !matches!(
+            self.current_token.kind,
+            TokenKind::Semicolon | TokenKind::RBrace | TokenKind::EOF
+        ) {
             expr = self.parse_expression(0);
         }
 
@@ -1326,14 +1349,54 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            if self.current_token.kind == TokenKind::GreaterThan {
-                self.advance(); // consume >
-            }
+            self.expect_closing(TokenKind::GreaterThan, ">", "MER0061");
         }
         params
     }
 
     fn parse_type_annotation(&mut self) -> Option<Type> {
+        if self.current_token.kind == TokenKind::Fn {
+            self.advance(); // consume fn
+            if self.current_token.kind != TokenKind::LParen {
+                self.diagnostics.push(Diagnostic::new(
+                    "Expected '(' after 'fn' in function type".to_string(),
+                    "MER0075".to_string(),
+                    self.current_token.span,
+                    DiagnosticCategory::Syntax,
+                    None,
+                ));
+                return None;
+            }
+            self.advance(); // consume (
+            let mut param_types = Vec::new();
+            while self.current_token.kind != TokenKind::RParen && self.current_token.kind != TokenKind::EOF {
+                param_types.push(self.parse_type_annotation()?);
+                if self.current_token.kind == TokenKind::Comma {
+                    self.advance();
+                } else if self.current_token.kind != TokenKind::RParen {
+                    self.diagnostics.push(Diagnostic::new(
+                        "Expected ',' or ')' in function type".to_string(),
+                        "MER0076".to_string(),
+                        self.current_token.span,
+                        DiagnosticCategory::Syntax,
+                        None,
+                    ));
+                    return None;
+                }
+            }
+            if self.current_token.kind != TokenKind::RParen {
+                return None;
+            }
+            self.advance(); // consume )
+            let ret_ty = if self.current_token.kind == TokenKind::Arrow {
+                self.advance();
+                self.parse_type_annotation()?
+            } else {
+                Type::Unit
+            };
+            return Some(Type::Function(param_types, Box::new(ret_ty)));
+        }
+
         if self.current_token.kind == TokenKind::Ampersand {
             self.advance(); // consume &
             let mut is_mut = false;
@@ -1495,18 +1558,29 @@ impl<'a> Parser<'a> {
                         if self.current_token.kind == TokenKind::LessThan {
                             self.advance(); // consume <
                             let mut type_args = Vec::new();
-                            if self.current_token.kind != TokenKind::GreaterThan {
-                                loop {
-                                    if let Some(t) = self.parse_type_annotation() {
-                                        type_args.push(t);
-                                    } else {
-                                        return None;
-                                    }
-                                    if self.current_token.kind == TokenKind::Comma {
-                                        self.advance();
-                                    } else {
-                                        break;
-                                    }
+                            if self.current_token.kind == TokenKind::GreaterThan {
+                                self.diagnostics.push(Diagnostic::new(
+                                    "Generic argument list cannot be empty".to_string(),
+                                    "MER0061".to_string(),
+                                    self.current_token.span,
+                                    DiagnosticCategory::Syntax,
+                                    None,
+                                ));
+                                self.advance();
+                                return None;
+                            }
+                            while self.current_token.kind != TokenKind::GreaterThan
+                                && self.current_token.kind != TokenKind::EOF
+                            {
+                                if let Some(t) = self.parse_type_annotation() {
+                                    type_args.push(t);
+                                } else {
+                                    return None;
+                                }
+                                if self.current_token.kind == TokenKind::Comma {
+                                    self.advance();
+                                } else {
+                                    break;
                                 }
                             }
                             if self.current_token.kind == TokenKind::GreaterThan {
@@ -1709,6 +1783,75 @@ impl<'a> Parser<'a> {
                 self.advance();
                 expr
             }
+            TokenKind::Pipe => {
+                let start_span = self.current_token.span;
+                self.advance(); // consume opening |
+                let mut params = Vec::new();
+                while self.current_token.kind != TokenKind::Pipe && self.current_token.kind != TokenKind::EOF {
+                    let param_name = match &self.current_token.kind {
+                        TokenKind::Identifier(n) => n.clone(),
+                        _ => {
+                            self.diagnostics.push(Diagnostic::new(
+                                "Expected parameter name in closure".to_string(),
+                                "MER0097".to_string(),
+                                self.current_token.span,
+                                DiagnosticCategory::Syntax,
+                                None,
+                            ));
+                            return None;
+                        }
+                    };
+                    self.advance();
+                    let param_ty = if self.current_token.kind == TokenKind::Colon {
+                        self.advance();
+                        Some(self.parse_type_annotation()?)
+                    } else {
+                        None
+                    };
+                    params.push((param_name, param_ty));
+                    if self.current_token.kind == TokenKind::Comma {
+                        self.advance();
+                    } else if self.current_token.kind != TokenKind::Pipe {
+                        self.diagnostics.push(Diagnostic::new(
+                            "Expected ',' or '|' in closure parameters".to_string(),
+                            "MER0098".to_string(),
+                            self.current_token.span,
+                            DiagnosticCategory::Syntax,
+                            None,
+                        ));
+                        return None;
+                    }
+                }
+                if self.current_token.kind != TokenKind::Pipe {
+                    self.diagnostics.push(Diagnostic::new(
+                        "Expected closing '|' in closure".to_string(),
+                        "MER0099".to_string(),
+                        self.current_token.span,
+                        DiagnosticCategory::Syntax,
+                        None,
+                    ));
+                    return None;
+                }
+                self.advance(); // consume closing |
+                let return_type = if self.current_token.kind == TokenKind::Arrow {
+                    self.advance();
+                    Some(self.parse_type_annotation()?)
+                } else {
+                    None
+                };
+                let body = if self.current_token.kind == TokenKind::LBrace {
+                    self.parse_block_expression()?
+                } else {
+                    self.parse_expression_impl(0, allow_struct)?
+                };
+                let span = Span::new(start_span.start, body.span().end);
+                Expr::Closure {
+                    params,
+                    return_type,
+                    body: Box::new(body),
+                    span,
+                }
+            }
             TokenKind::Match => {
                 self.parse_match_expression()?
             }
@@ -1908,10 +2051,7 @@ impl<'a> Parser<'a> {
                             return None;
                         }
                     }
-                    let end_span = self.current_token.span;
-                    if self.current_token.kind == TokenKind::RBrace {
-                        self.advance(); // consume }
-                    }
+                    let end_span = self.expect_closing(TokenKind::RBrace, "}", "MER0021");
                     Expr::StructInit {
                         name,
                         type_args: vec![],
@@ -1947,10 +2087,7 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                 }
-                let end_span = self.current_token.span;
-                if self.current_token.kind == TokenKind::RBracket {
-                    self.advance(); // consume ]
-                }
+                let end_span = self.expect_closing(TokenKind::RBracket, "]", "MER0088");
                 Expr::ArrayInit {
                     elements,
                     span: Span::new(start_span.start, end_span.end),
@@ -1999,12 +2136,24 @@ impl<'a> Parser<'a> {
                         value: Box::new(right),
                         span,
                     };
-                } else {
+                } else if matches!(
+                    left,
+                    Expr::Identifier(_, _) | Expr::Index { .. } | Expr::Dereference { .. }
+                ) {
                     left = Expr::Assign {
                         target: Box::new(left),
                         value: Box::new(right),
                         span,
                     };
+                } else {
+                    self.diagnostics.push(Diagnostic::new(
+                        "Invalid left-hand side of assignment".to_string(),
+                        "MER0035".to_string(),
+                        left.span(),
+                        DiagnosticCategory::Syntax,
+                        Some("Only variables, fields, array indices, or dereferences can be assigned to.".to_string()),
+                    ));
+                    left = Expr::Error(span);
                 }
             } else if self.current_token.kind == TokenKind::LParen {
                 self.advance(); // consume (
@@ -2141,6 +2290,15 @@ impl<'a> Parser<'a> {
                 self.advance(); // consume ?
                 let span = Span::new(left.span().start, self.current_token.span.end);
                 left = Expr::Try(Box::new(left), span);
+            } else if self.current_token.kind == TokenKind::As {
+                self.advance(); // consume as
+                let target_type = self.parse_type_annotation()?;
+                let span = Span::new(left.span().start, self.current_token.span.start);
+                left = Expr::Cast {
+                    expr: Box::new(left),
+                    target_type,
+                    span,
+                };
             } else if self.current_token.kind == TokenKind::DotDot || self.current_token.kind == TokenKind::DotDotEqual {
                 let inclusive = self.current_token.kind == TokenKind::DotDotEqual;
                 self.advance();
@@ -2401,10 +2559,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end_span = self.current_token.span;
-        if self.current_token.kind == TokenKind::RBrace {
-            self.advance(); // consume }
-        }
+        let end_span = self.expect_closing(TokenKind::RBrace, "}", "MER0021");
 
         Some(Expr::Match {
             value: Box::new(value),
@@ -2455,6 +2610,7 @@ impl<'a> Parser<'a> {
             | TokenKind::GreaterThan 
             | TokenKind::GreaterThanEqual => 5,
             TokenKind::DotDot | TokenKind::DotDotEqual => 4,
+            TokenKind::As => 25,
             TokenKind::Equal => 2,
             TokenKind::Dot | TokenKind::LBracket | TokenKind::Question => 40,
             _ => 0,
@@ -2506,7 +2662,7 @@ mod tests {
         match &program.statements[0] {
             Stmt::Let { name, mutable, type_annotation, initializer, .. } => {
                 assert_eq!(name, "x");
-                assert_eq!(*mutable, true);
+                assert!(*mutable);
                 assert_eq!(*type_annotation, Some(Type::Int));
                 if let Expr::Int(n, _) = initializer {
                     assert_eq!(*n, 42);
@@ -2534,5 +2690,51 @@ mod tests {
         
         assert!(!parser.diagnostics.is_empty());
         assert_eq!(program.statements.len(), 2);
+    }
+
+    #[test]
+    fn test_multiline_doc_comments_and_nested_impl_generics() {
+        let source = "
+            /// First doc line
+            /// Second doc line
+            fn greet() {}
+
+            impl<T> Box<Vec<T>> {
+                fn size(self) -> Int { 0 }
+            }
+        ";
+        let lexer = Lexer::new(source);
+        let mut parser = Parser::new(lexer);
+        let program = parser.parse_program();
+        assert!(parser.diagnostics.is_empty(), "Unexpected diagnostics: {:?}", parser.diagnostics);
+        assert_eq!(program.statements.len(), 2);
+        if let Stmt::Function { doc_comment, .. } = &program.statements[0] {
+            assert_eq!(doc_comment.as_deref(), Some("First doc line\nSecond doc line"));
+        } else {
+            panic!("Expected Function");
+        }
+    }
+
+    #[test]
+    fn test_parser_rejects_unclosed_delimiters_invalid_lvalue_and_empty_generics() {
+        let mut p1 = Parser::new(Lexer::new("struct Foo { x: Int,"));
+        p1.parse_program();
+        assert!(p1.diagnostics.iter().any(|d| d.machine_code == "MER0021"));
+
+        let mut p1b = Parser::new(Lexer::new("struct Foo { x: Int"));
+        p1b.parse_program();
+        assert!(!p1b.diagnostics.is_empty());
+
+        let mut p2 = Parser::new(Lexer::new("1 = 2;"));
+        p2.parse_program();
+        assert!(p2.diagnostics.iter().any(|d| d.machine_code == "MER0035"));
+
+        let mut p3 = Parser::new(Lexer::new("let m: HashMap<> = 0;"));
+        p3.parse_program();
+        assert!(p3.diagnostics.iter().any(|d| d.machine_code == "MER0061"));
+
+        let mut p4 = Parser::new(Lexer::new("fn f() { return; }"));
+        p4.parse_program();
+        assert!(p4.diagnostics.is_empty(), "Bare return; should parse cleanly: {:?}", p4.diagnostics);
     }
 }

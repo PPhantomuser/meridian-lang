@@ -2,7 +2,7 @@
   "name": "meridian-lang",
   "displayName": "Meridian Language",
   "description": "Official VSCode extension for the Meridian programming language.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "meridian-lang",
   "engines": {
     "vscode": "^1.75.0"
@@ -10,7 +10,7 @@
   "categories": [
     "Programming Languages"
   ],
-  "icon": "icon.svg",
+  "icon": "icon.png",
   "contributes": {
     "languages": [
       {

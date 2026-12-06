@@ -5,3 +5,7 @@ edition = "2021"
 
 [dependencies]
 meridian_ast = { path = "../ast" }
+
+[dev-dependencies]
+meridian_lexer = { path = "../lexer" }
+meridian_parser = { path = "../parser" }

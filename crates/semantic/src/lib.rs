@@ -19,7 +19,7 @@ struct SymbolInfo {
     ty: Type,
     mutable: bool,
     span: Span,
-    borrows: Vec<BorrowKind>,
+    borrows: Vec<(BorrowKind, usize)>,
 }
 
 #[derive(Clone)]
@@ -153,6 +153,23 @@ impl SemanticAnalyzer {
             ("string_split", vec![Type::String, Type::String], Type::Array(Box::new(Type::String))),
             ("string_contains", vec![Type::String, Type::String], Type::Bool),
             ("string_substring", vec![Type::String, Type::Int, Type::Int], Type::String),
+            ("json_parse", vec![Type::String], Type::Result(Box::new(Type::Unknown), Box::new(Type::String))),
+            ("json_stringify", vec![Type::Unknown], Type::String),
+            ("string_trim", vec![Type::String], Type::String),
+            ("string_replace", vec![Type::String, Type::String, Type::String], Type::String),
+            ("assert_eq", vec![Type::Unknown, Type::Unknown], Type::Unit),
+            ("len", vec![Type::Unknown], Type::Int),
+            ("array_push", vec![Type::Array(Box::new(Type::Unknown)), Type::Unknown], Type::Unit),
+            ("array_pop", vec![Type::Array(Box::new(Type::Unknown))], Type::Option(Box::new(Type::Unknown))),
+            ("read_dir", vec![Type::String], Type::Result(Box::new(Type::Array(Box::new(Type::String))), Box::new(Type::String))),
+            ("env_var", vec![Type::String], Type::Option(Box::new(Type::String))),
+            ("env_args", vec![], Type::Array(Box::new(Type::String))),
+            ("time_now_ms", vec![], Type::Int),
+            ("sleep_ms", vec![Type::Int], Type::Unit),
+            ("math_sqrt", vec![Type::Number], Type::Number),
+            ("math_pow", vec![Type::Number, Type::Number], Type::Number),
+            ("math_floor", vec![Type::Number], Type::Number),
+            ("math_ceil", vec![Type::Number], Type::Number),
         ];
 
         for (name, params, ret) in native_funcs {
@@ -175,7 +192,7 @@ impl SemanticAnalyzer {
         if expected == actual {
             return true;
         }
-        if *expected == Type::Unknown || *actual == Type::Unknown || *actual == Type::Error {
+        if *expected == Type::Unknown || *actual == Type::Unknown || *expected == Type::Error || *actual == Type::Error {
             return true;
         }
         match (expected, actual) {
@@ -194,10 +211,163 @@ impl SemanticAnalyzer {
             (Type::Array(inner1), Type::Array(inner2)) => {
                 self.types_compatible(inner1, inner2)
             }
-            (Type::Reference(inner1, mut1), Type::Reference(inner2, mut2)) => {
+            (Type::Future(inner1), Type::Future(inner2)) => {
+                self.types_compatible(inner1, inner2)
+            }
+            (Type::Function(p1, r1), Type::Function(p2, r2)) => {
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2.iter()).all(|(a, b)| self.types_compatible(a, b))
+                    && self.types_compatible(r1, r2)
+            }
+            (Type::Reference(inner1, mut1), Type::Reference(inner2, mut2))
+            | (Type::RawPointer(inner1, mut1), Type::RawPointer(inner2, mut2)) => {
                 (*mut1 == *mut2 || (!*mut1 && *mut2)) && self.types_compatible(inner1, inner2)
             }
             _ => false,
+        }
+    }
+
+    fn check_builtin_arity(&mut self, method_name: &str, expected: usize, got: usize, span: Span) -> bool {
+        if expected != got {
+            self.diagnostics.push(Diagnostic::new(
+                format!("Method '{}' expects {} argument(s), but {} were provided", method_name, expected, got),
+                "MER0110".to_string(),
+                span,
+                DiagnosticCategory::Semantic,
+                None,
+            ));
+            false
+        } else {
+            true
+        }
+    }
+
+    fn analyze_builtin_method(
+        &mut self,
+        obj_ty: &Type,
+        method_name: &str,
+        arg_types: &[Type],
+        arguments: &[Expr],
+        span: Span,
+    ) -> Option<Type> {
+        let base_ty = match obj_ty {
+            Type::Reference(inner, _) => inner.as_ref(),
+            other => other,
+        };
+        match base_ty {
+            Type::Array(elem_ty) => match method_name {
+                "len" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "array_len".to_string());
+                    Some(Type::Int)
+                }
+                "push" => {
+                    if self.check_builtin_arity(method_name, 1, arg_types.len(), span)
+                        && !self.types_compatible(elem_ty, &arg_types[0])
+                    {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Type mismatch in 'push': expected {:?}, found {:?}", elem_ty, arg_types[0]),
+                            "MER0102".to_string(),
+                            arguments[0].span(),
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    }
+                    self.resolved_names.insert(span, "array_push".to_string());
+                    Some(Type::Unit)
+                }
+                "pop" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "array_pop".to_string());
+                    Some(Type::Option(elem_ty.clone()))
+                }
+                _ => None,
+            },
+            Type::String => match method_name {
+                "len" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "string_len".to_string());
+                    Some(Type::Int)
+                }
+                "contains" => {
+                    if self.check_builtin_arity(method_name, 1, arg_types.len(), span)
+                        && !self.types_compatible(&Type::String, &arg_types[0])
+                    {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Type mismatch in 'contains': expected String, found {:?}", arg_types[0]),
+                            "MER0102".to_string(),
+                            arguments[0].span(),
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    }
+                    self.resolved_names.insert(span, "string_contains".to_string());
+                    Some(Type::Bool)
+                }
+                "trim" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "string_trim".to_string());
+                    Some(Type::String)
+                }
+                _ => None,
+            },
+            Type::Option(inner) => match method_name {
+                "is_some" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "__builtin_is_variant_0".to_string());
+                    Some(Type::Bool)
+                }
+                "is_none" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "__builtin_is_variant_1".to_string());
+                    Some(Type::Bool)
+                }
+                "unwrap_or" => {
+                    if self.check_builtin_arity(method_name, 1, arg_types.len(), span)
+                        && !self.types_compatible(inner, &arg_types[0])
+                    {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Type mismatch in 'unwrap_or': expected {:?}, found {:?}", inner, arg_types[0]),
+                            "MER0102".to_string(),
+                            arguments[0].span(),
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    }
+                    self.resolved_names.insert(span, "__builtin_unwrap_or".to_string());
+                    Some(inner.as_ref().clone())
+                }
+                _ => None,
+            },
+            Type::Result(ok_ty, _) => match method_name {
+                "is_ok" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "__builtin_is_variant_0".to_string());
+                    Some(Type::Bool)
+                }
+                "is_err" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "__builtin_is_variant_1".to_string());
+                    Some(Type::Bool)
+                }
+                "unwrap_or" => {
+                    if self.check_builtin_arity(method_name, 1, arg_types.len(), span)
+                        && !self.types_compatible(ok_ty, &arg_types[0])
+                    {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Type mismatch in 'unwrap_or': expected {:?}, found {:?}", ok_ty, arg_types[0]),
+                            "MER0102".to_string(),
+                            arguments[0].span(),
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    }
+                    self.resolved_names.insert(span, "__builtin_unwrap_or".to_string());
+                    Some(ok_ty.as_ref().clone())
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -214,7 +384,9 @@ impl SemanticAnalyzer {
             Type::Struct(name) => {
                 if self.enums.contains_key(name) || self.generic_enums.contains_key(name) {
                     *ty = Type::Enum(name.clone());
-                } else if !self.structs.contains_key(name) && !self.generic_structs.contains_key(name) && !matches!(name.as_str(), "HashMap" | "HashSet" | "VecDeque" | "TcpListener" | "TcpStream" | "Library" | "Function") {
+                } else if matches!(name.as_str(), "HashMap" | "HashSet" | "VecDeque" | "TcpListener" | "TcpStream" | "Library" | "Function") {
+                    *ty = Type::Native(name.clone());
+                } else if !self.structs.contains_key(name) && !self.generic_structs.contains_key(name) {
                     self.diagnostics.push(Diagnostic::new(
                         format!("Unknown type '{}'", name),
                         "MER0100".to_string(),
@@ -227,6 +399,12 @@ impl SemanticAnalyzer {
             }
             Type::Reference(inner, _) => self.resolve_type(inner, span),
             Type::Future(inner) => self.resolve_type(inner, span),
+            Type::Function(params, ret) => {
+                for p in params.iter_mut() {
+                    self.resolve_type(p, span);
+                }
+                self.resolve_type(ret, span);
+            }
             Type::Generic(name, type_args) => {
                 for arg in type_args.iter_mut() {
                     self.resolve_type(arg, span);
@@ -365,6 +543,7 @@ impl SemanticAnalyzer {
                 self.resolve_type(err, span);
             }
             Type::Array(inner) => self.resolve_type(inner, span),
+            Type::RawPointer(inner, _) => self.resolve_type(inner, span),
             _ => {}
         }
     }
@@ -375,6 +554,12 @@ impl SemanticAnalyzer {
 
     fn exit_scope(&mut self) {
         self.scopes.pop();
+        let current_depth = self.scopes.len();
+        for scope in self.scopes.iter_mut() {
+            for info in scope.values_mut() {
+                info.borrows.retain(|(_, depth)| *depth <= current_depth);
+            }
+        }
     }
 
     #[allow(clippy::map_entry)]
@@ -396,6 +581,7 @@ impl SemanticAnalyzer {
     }
 
     fn borrow_variable(&mut self, name: &str, kind: BorrowKind, span: Span) -> bool {
+        let borrow_depth = self.scopes.len();
         for scope in self.scopes.iter_mut().rev() {
             if let Some(info) = scope.get_mut(name) {
                 if kind == BorrowKind::Exclusive {
@@ -419,19 +605,17 @@ impl SemanticAnalyzer {
                         ));
                         return false;
                     }
-                } else {
-                    if info.borrows.contains(&BorrowKind::Exclusive) {
-                        self.diagnostics.push(Diagnostic::new(
-                            format!("Cannot borrow '{}' immutably because it is already borrowed mutably", name),
-                            "MER0122".to_string(),
-                            span,
-                            DiagnosticCategory::Semantic,
-                            None,
-                        ));
-                        return false;
-                    }
+                } else if info.borrows.iter().any(|(k, _)| *k == BorrowKind::Exclusive) {
+                    self.diagnostics.push(Diagnostic::new(
+                        format!("Cannot borrow '{}' immutably because it is already borrowed mutably", name),
+                        "MER0122".to_string(),
+                        span,
+                        DiagnosticCategory::Semantic,
+                        None,
+                    ));
+                    return false;
                 }
-                info.borrows.push(kind);
+                info.borrows.push((kind, borrow_depth));
                 return true;
             }
         }
@@ -735,13 +919,18 @@ impl SemanticAnalyzer {
                     is_extern: false,
                     type_params: type_params.clone(),
                 };
-                self.functions.insert(name.clone(), sig);
+                if self.current_impl_target.is_none() {
+                    self.functions.insert(name.clone(), sig);
+                }
 
                 self.enter_scope();
                 for param in &resolved_parameters {
                     self.declare_variable(param.name.clone(), param.ty.clone(), false, param.span);
                 }
 
+                let prev_ret_ty = self.current_function_return_type.clone();
+                let prev_unsafe = self.in_unsafe_block;
+                self.in_unsafe_block = false;
                 self.current_function_return_type = Some(resolved_return_type.clone());
                 
                 let actual_return_type = self.analyze_expression(body);
@@ -777,6 +966,8 @@ impl SemanticAnalyzer {
                 }
                 
                 self.exit_scope();
+                self.current_function_return_type = prev_ret_ty;
+                self.in_unsafe_block = prev_unsafe;
             }
             Stmt::While { condition, body, .. } => {
                 let cond_ty = self.analyze_expression(condition);
@@ -796,7 +987,9 @@ impl SemanticAnalyzer {
             }
             Stmt::For { iterator, iterable, body, span } => {
                 let iter_ty = self.analyze_expression(iterable);
-                let yielded_ty = if self.types_compatible(&Type::Number, &iter_ty) {
+                let yielded_ty = if self.types_compatible(&Type::Int, &iter_ty) {
+                    Type::Int
+                } else if self.types_compatible(&Type::Number, &iter_ty) {
                     Type::Number
                 } else {
                     self.diagnostics.push(Diagnostic::new(
@@ -976,7 +1169,7 @@ impl SemanticAnalyzer {
             }
             Expr::Identifier(name, span) => {
                 if let Some(info) = self.lookup_variable(name) {
-                    if info.borrows.contains(&BorrowKind::Exclusive) {
+                    if info.borrows.iter().any(|(k, _)| *k == BorrowKind::Exclusive) {
                         self.diagnostics.push(Diagnostic::new(
                             format!("Cannot move or access variable '{}' because it is mutably borrowed", name),
                             "MER0156".to_string(),
@@ -1102,7 +1295,12 @@ impl SemanticAnalyzer {
             Expr::Try(expr, span) => {
                 let inner_ty = self.analyze_expression(expr);
                 if let Type::Result(ok, err) = inner_ty {
-                    if let Some(Type::Result(_, func_err)) = &self.current_function_return_type {
+                    let expected_ret = match &self.current_function_return_type {
+                        Some(Type::Future(inner)) => Some(inner.as_ref()),
+                        Some(other) => Some(other),
+                        None => None,
+                    };
+                    if let Some(Type::Result(_, func_err)) = expected_ret {
                         if !self.types_compatible(func_err, &err) {
                             self.diagnostics.push(Diagnostic::new(
                                 format!("Try operator `?` error type mismatch: function returns `Result<_, {:?}>` but expression gives `Result<_, {:?}>`", func_err, err),
@@ -1298,7 +1496,7 @@ impl SemanticAnalyzer {
                         self.index.usages.insert(*callee_span, signature.span);
                         let unsafe_funcs = [
                             "process_output", "process_spawn", "tcp_bind", "tcp_accept", "tcp_read", "tcp_write",
-                            "file_write", "file_append", "file_delete", "file_exists", "read_file",
+                            "file_write", "file_append", "file_delete", "file_exists", "read_file", "read_dir",
                             "dlopen", "dlsym", "dlcall"
                         ];
                         
@@ -1314,7 +1512,7 @@ impl SemanticAnalyzer {
                         
                         // Capability checks
                         let needs_net = ["tcp_bind", "tcp_accept", "tcp_read", "tcp_write"];
-                        let needs_fs = ["file_write", "file_append", "file_delete", "file_exists", "read_file"];
+                        let needs_fs = ["file_write", "file_append", "file_delete", "file_exists", "read_file", "read_dir"];
                         let needs_run = ["process_output", "process_spawn"];
                         let needs_ffi = ["dlopen", "dlsym", "dlcall"];
                         
@@ -1387,6 +1585,42 @@ impl SemanticAnalyzer {
                             }
                         }
                         signature.return_type
+                    } else if let Some(sym) = self.lookup_variable(name) {
+                        let var_ty = sym.ty;
+                        if let Type::Function(param_tys, ret_ty) = var_ty {
+                            if param_tys.len() != arguments.len() {
+                                self.diagnostics.push(Diagnostic::new(
+                                    format!("Closure '{}' expects {} arguments, but {} were provided", name, param_tys.len(), arguments.len()),
+                                    "MER0110".to_string(),
+                                    *span,
+                                    DiagnosticCategory::Semantic,
+                                    None,
+                                ));
+                            } else {
+                                for (i, arg) in arguments.iter().enumerate() {
+                                    let arg_ty = self.analyze_expression(arg);
+                                    if !self.types_compatible(&param_tys[i], &arg_ty) {
+                                        self.diagnostics.push(Diagnostic::new(
+                                            format!("Type mismatch in argument {}: expected {:?}, found {:?}", i + 1, param_tys[i], arg_ty),
+                                            "MER0102".to_string(),
+                                            arg.span(),
+                                            DiagnosticCategory::Type,
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+                            *ret_ty
+                        } else {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("'{}' is not a function (found {:?})", name, var_ty),
+                                "MER0112".to_string(),
+                                *span,
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
+                            Type::Error
+                        }
                     } else {
                         self.diagnostics.push(Diagnostic::new(
                             format!("Cannot find function '{}' in this scope", name),
@@ -1398,17 +1632,44 @@ impl SemanticAnalyzer {
                         Type::Error
                     }
                 } else {
-                    self.diagnostics.push(Diagnostic::new(
-                        "Cannot call a non-identifier expression".to_string(),
-                        "MER0112".to_string(),
-                        callee.span(),
-                        DiagnosticCategory::Syntax,
-                        None,
-                    ));
-                    for arg in arguments {
-                        self.analyze_expression(arg);
+                    let callee_ty = self.analyze_expression(callee);
+                    if let Type::Function(param_tys, ret_ty) = callee_ty {
+                        if param_tys.len() != arguments.len() {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Closure expects {} arguments, but {} were provided", param_tys.len(), arguments.len()),
+                                "MER0110".to_string(),
+                                *span,
+                                DiagnosticCategory::Semantic,
+                                None,
+                            ));
+                        } else {
+                            for (i, arg) in arguments.iter().enumerate() {
+                                let arg_ty = self.analyze_expression(arg);
+                                if !self.types_compatible(&param_tys[i], &arg_ty) {
+                                    self.diagnostics.push(Diagnostic::new(
+                                        format!("Type mismatch in argument {}: expected {:?}, found {:?}", i + 1, param_tys[i], arg_ty),
+                                        "MER0102".to_string(),
+                                        arg.span(),
+                                        DiagnosticCategory::Type,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                        *ret_ty
+                    } else {
+                        self.diagnostics.push(Diagnostic::new(
+                            "Cannot call a non-identifier expression".to_string(),
+                            "MER0112".to_string(),
+                            callee.span(),
+                            DiagnosticCategory::Syntax,
+                            None,
+                        ));
+                        for arg in arguments {
+                            self.analyze_expression(arg);
+                        }
+                        Type::Error
                     }
-                    Type::Error
                 }
             }
             Expr::Group(expr, _) => {
@@ -1417,28 +1678,113 @@ impl SemanticAnalyzer {
             Expr::Range { start, end, .. } => {
                 let start_ty = self.analyze_expression(start);
                 let end_ty = self.analyze_expression(end);
-                
-                if start_ty != Type::Number && start_ty != Type::Error && start_ty != Type::Unknown {
+
+                let is_numeric = |t: &Type| {
+                    matches!(t, Type::Int | Type::Number | Type::Error | Type::Unknown)
+                };
+
+                if !is_numeric(&start_ty) {
                     self.diagnostics.push(Diagnostic::new(
-                        format!("Range start must be a Number, found {:?}", start_ty),
+                        format!("Range start must be Int or Number, found {:?}", start_ty),
                         "MER0117".to_string(),
                         start.span(),
                         DiagnosticCategory::Type,
                         None,
                     ));
                 }
-                
-                if end_ty != Type::Number && end_ty != Type::Error && end_ty != Type::Unknown {
+
+                if !is_numeric(&end_ty) {
                     self.diagnostics.push(Diagnostic::new(
-                        format!("Range end must be a Number, found {:?}", end_ty),
+                        format!("Range end must be Int or Number, found {:?}", end_ty),
                         "MER0118".to_string(),
                         end.span(),
                         DiagnosticCategory::Type,
                         None,
                     ));
                 }
-                
-                Type::Number
+
+                if start_ty == Type::Int && end_ty == Type::Int {
+                    Type::Int
+                } else if start_ty == Type::Number && end_ty == Type::Number {
+                    Type::Number
+                } else if !matches!(start_ty, Type::Error | Type::Unknown)
+                    && !matches!(end_ty, Type::Error | Type::Unknown)
+                    && start_ty != end_ty
+                {
+                    self.diagnostics.push(Diagnostic::new(
+                        format!(
+                            "Range bounds must have the same type (found {:?} and {:?})",
+                            start_ty, end_ty
+                        ),
+                        "MER0119".to_string(),
+                        start.span(),
+                        DiagnosticCategory::Type,
+                        Some("Use matching types like `0..10` (Int) or `0.0..10.0` (Number).".to_string()),
+                    ));
+                    Type::Error
+                } else if start_ty == Type::Int || end_ty == Type::Int {
+                    Type::Int
+                } else {
+                    Type::Number
+                }
+            }
+            Expr::Cast { expr, target_type, span } => {
+                let src_ty = self.analyze_expression(expr);
+                let valid = src_ty == *target_type
+                    || matches!(
+                        (&src_ty, target_type),
+                        (Type::Int, Type::Number)
+                            | (Type::Number, Type::Int)
+                            | (Type::Bool, Type::Int)
+                            | (Type::Error, _)
+                            | (Type::Unknown, _)
+                    );
+                if !valid {
+                    self.diagnostics.push(Diagnostic::new(
+                        format!("Cannot cast {:?} to {:?}", src_ty, target_type),
+                        "MER0120".to_string(),
+                        *span,
+                        DiagnosticCategory::Type,
+                        Some("Supported casts: Int <-> Number, Bool -> Int.".to_string()),
+                    ));
+                    return Type::Error;
+                }
+                target_type.clone()
+            }
+            Expr::Closure { params, return_type, body, span } => {
+                self.enter_scope();
+                let mut resolved_params = Vec::new();
+                for (name, opt_ty) in params {
+                    let mut p_ty = opt_ty.clone().unwrap_or(Type::Unknown);
+                    self.resolve_type(&mut p_ty, *span);
+                    self.declare_variable(name.clone(), p_ty.clone(), false, *span);
+                    resolved_params.push(p_ty);
+                }
+                let prev_ret = self.current_function_return_type.clone();
+                let mut resolved_ret = return_type.clone();
+                if let Some(ref mut r_ty) = resolved_ret {
+                    self.resolve_type(r_ty, *span);
+                }
+                self.current_function_return_type = resolved_ret.clone();
+                let body_ty = self.analyze_expression(body);
+                self.current_function_return_type = prev_ret;
+                self.exit_scope();
+
+                let final_ret = if let Some(expected_ret) = resolved_ret {
+                    if !self.types_compatible(&expected_ret, &body_ty) {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Closure return type mismatch: expected {:?}, found {:?}", expected_ret, body_ty),
+                            "MER0102".to_string(),
+                            body.span(),
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    }
+                    expected_ret
+                } else {
+                    body_ty
+                };
+                Type::Function(resolved_params, Box::new(final_ret))
             }
             Expr::Borrow { expr, is_mut, span } => {
                 let inner_ty = self.analyze_expression(expr);
@@ -1485,9 +1831,17 @@ impl SemanticAnalyzer {
             }
             Expr::AsyncBlock { statements, span: _ } => {
                 self.enter_scope();
-                let last_type = Type::Unit;
-                for stmt in statements {
-                    self.analyze_statement(stmt);
+                let mut last_type = Type::Unit;
+                for (i, stmt) in statements.iter().enumerate() {
+                    if i == statements.len() - 1 {
+                        if let Stmt::Expr(e) = stmt {
+                            last_type = self.analyze_expression(e);
+                        } else {
+                            self.analyze_statement(stmt);
+                        }
+                    } else {
+                        self.analyze_statement(stmt);
+                    }
                 }
                 self.exit_scope();
                 Type::Future(Box::new(last_type))
@@ -1579,6 +1933,10 @@ impl SemanticAnalyzer {
                     arg_types.push(self.analyze_expression(arg));
                 }
 
+                if let Some(ret_ty) = self.analyze_builtin_method(&obj_ty, method_name, &arg_types, arguments, *span) {
+                    return ret_ty;
+                }
+
                 let obj_base_type_name = match &obj_ty {
                     Type::Struct(n) | Type::Enum(n) => Some(n.clone()),
                     Type::Reference(inner, _) => {
@@ -1615,6 +1973,16 @@ impl SemanticAnalyzer {
                             self.resolved_names.insert(*span, mangled_name);
 
                             // We check the 'self' argument which is the first argument
+                            if signature.parameters.is_empty() {
+                                self.diagnostics.push(Diagnostic::new(
+                                    format!("Method '{}' does not take a 'self' receiver", method_name),
+                                    "MER0110".to_string(),
+                                    *span,
+                                    DiagnosticCategory::Semantic,
+                                    None,
+                                ));
+                                return signature.return_type;
+                            }
                             let expected_self_ty = &signature.parameters[0];
 
                             let mut adjusted_obj_ty = obj_ty.clone();
@@ -1697,7 +2065,11 @@ impl SemanticAnalyzer {
                 self.enter_scope();
                 
                 let mut block_type = Type::Unit;
+                let mut diverges = false;
                 for (i, stmt) in statements.iter().enumerate() {
+                    if matches!(stmt, Stmt::Return(..) | Stmt::Break(..) | Stmt::Continue(..)) {
+                        diverges = true;
+                    }
                     if i == statements.len() - 1 {
                         if let Stmt::Expr(e) = stmt {
                             block_type = self.analyze_expression(e);
@@ -1711,7 +2083,7 @@ impl SemanticAnalyzer {
                 
                 self.exit_scope();
                 self.in_unsafe_block = prev_unsafe;
-                block_type
+                if diverges { Type::Unknown } else { block_type }
             }
             Expr::FieldAccess { object, field_name, span } => {
                 let mut obj_ty = self.analyze_expression(object);
@@ -1745,8 +2117,33 @@ impl SemanticAnalyzer {
             }
             Expr::FieldAssign { object, field_name, value, span } => {
                 let mut obj_ty = self.analyze_expression(object);
-                while let Type::Reference(inner, _) = obj_ty {
+                let mut mutated_through_immut_ref = false;
+                while let Type::Reference(inner, is_mut) = obj_ty {
+                    if !is_mut {
+                        mutated_through_immut_ref = true;
+                    }
                     obj_ty = *inner;
+                }
+                if mutated_through_immut_ref {
+                    self.diagnostics.push(Diagnostic::new(
+                        format!("Cannot assign to field '{}' behind an immutable reference", field_name),
+                        "MER0101".to_string(),
+                        *span,
+                        DiagnosticCategory::Semantic,
+                        Some("Use a mutable reference '&mut'.".to_string()),
+                    ));
+                } else if let Expr::Identifier(var_name, _) = object.as_ref() {
+                    if let Some(info) = self.lookup_variable(var_name) {
+                        if !matches!(info.ty, Type::Reference(_, _)) && !info.mutable {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Cannot assign to field '{}' of immutable variable '{}'", field_name, var_name),
+                                "MER0101".to_string(),
+                                *span,
+                                DiagnosticCategory::Semantic,
+                                Some("Declare the variable as 'let mut'.".to_string()),
+                            ));
+                        }
+                    }
                 }
                 
                 let val_ty = self.analyze_expression(value);
@@ -1815,10 +2212,9 @@ impl SemanticAnalyzer {
                 };
 
                 if let Some(sig) = self.structs.get(&actual_name).cloned() {
-                    for (f_name, f_expr) in fields {
-                        let f_ty = self.analyze_expression(f_expr);
+                    for (f_name, f_ty) in &field_types {
                         if let Some((_, expected_ty)) = sig.fields.iter().find(|(n, _)| n == f_name) {
-                            if !self.types_compatible(expected_ty, &f_ty) {
+                            if !self.types_compatible(expected_ty, f_ty) {
                                 self.diagnostics.push(Diagnostic::new(
                                     format!("Type mismatch in field '{}': expected {:?}, found {:?}", f_name, expected_ty, f_ty),
                                     "MER0153".to_string(),
@@ -1831,6 +2227,17 @@ impl SemanticAnalyzer {
                             self.diagnostics.push(Diagnostic::new(
                                 format!("Field '{}' not found in struct '{}'", f_name, name),
                                 "MER0154".to_string(),
+                                *span,
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
+                        }
+                    }
+                    for (req_name, _) in &sig.fields {
+                        if !field_types.contains_key(req_name) {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Missing field '{}' in initializer of struct '{}'", req_name, name),
+                                "MER0143".to_string(),
                                 *span,
                                 DiagnosticCategory::Type,
                                 None,
@@ -1855,7 +2262,7 @@ impl SemanticAnalyzer {
                     let ty = self.analyze_expression(elem);
                     if elem_ty == Type::Unknown && ty != Type::Error {
                         elem_ty = ty;
-                    } else if elem_ty != Type::Unknown && ty != Type::Error && ty != elem_ty {
+                    } else if elem_ty != Type::Unknown && ty != Type::Error && !self.types_compatible(&elem_ty, &ty) {
                         self.diagnostics.push(Diagnostic::new(
                             format!("Array elements have inconsistent types: {:?} and {:?}", elem_ty, ty),
                             "MER0156".to_string(),
@@ -1895,7 +2302,7 @@ impl SemanticAnalyzer {
                     let ty = self.analyze_expression(expr);
                     if return_type == Type::Unknown && ty != Type::Error {
                         return_type = ty;
-                    } else if return_type != Type::Unknown && ty != Type::Error && return_type != ty {
+                    } else if return_type != Type::Unknown && ty != Type::Error && !self.types_compatible(&return_type, &ty) {
                         self.diagnostics.push(Diagnostic::new(
                             format!("Match arms have incompatible types: {:?} and {:?}", return_type, ty),
                             "MER0159".to_string(),
@@ -2130,6 +2537,14 @@ impl SemanticAnalyzer {
                         } else if let Some(sig) = self.enums.get(enum_name) {
                             if let Some((_, vtypes)) = sig.variants.iter().find(|(n, _)| n == variant_name) {
                                 payload_tys = vtypes.clone();
+                            } else {
+                                self.diagnostics.push(Diagnostic::new(
+                                    format!("Variant '{}' not found in enum '{}'", variant_name, enum_name),
+                                    "MER0173".to_string(),
+                                    *span,
+                                    DiagnosticCategory::Type,
+                                    None,
+                                ));
                             }
                         }
                     }
@@ -2146,6 +2561,14 @@ impl SemanticAnalyzer {
                             payload_tys = vec![*inner.clone()];
                         } else if variant_name == "None" {
                             payload_tys = vec![];
+                        } else {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Variant '{}' not found in Option", variant_name),
+                                "MER0173".to_string(),
+                                *span,
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
                         }
                     }
                     Type::Result(ok_ty, err_ty) => {
@@ -2161,6 +2584,14 @@ impl SemanticAnalyzer {
                             payload_tys = vec![*ok_ty.clone()];
                         } else if variant_name == "Err" {
                             payload_tys = vec![*err_ty.clone()];
+                        } else {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Variant '{}' not found in Result", variant_name),
+                                "MER0173".to_string(),
+                                *span,
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
                         }
                     }
                     Type::Unknown | Type::Error => {}
@@ -2175,7 +2606,7 @@ impl SemanticAnalyzer {
                     }
                 }
                 
-                if !binding_names.is_empty() && payload_tys.len() != binding_names.len() && !matches!(ty, Type::Unknown | Type::Error) {
+                if payload_tys.len() != binding_names.len() && !matches!(ty, Type::Unknown | Type::Error) {
                     self.diagnostics.push(Diagnostic::new(
                         format!("Pattern expected {} bindings, found {}", payload_tys.len(), binding_names.len()),
                         "MER0162".to_string(),
@@ -2197,5 +2628,103 @@ impl SemanticAnalyzer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_lexer::Lexer;
+    use meridian_parser::Parser;
+
+    fn analyze(src: &str) -> Vec<Diagnostic> {
+        let mut parser = Parser::new(Lexer::new(src));
+        let program = parser.parse_program();
+        assert!(parser.diagnostics.is_empty(), "Parser diagnostics: {:?}", parser.diagnostics);
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.analyze_program(&program);
+        analyzer.diagnostics
+    }
+
+    #[test]
+    fn test_native_hashmap_annotation_and_json_functions() {
+        let diags = analyze(
+            r#"
+            fn main() {
+                let m: HashMap = hashmap_new();
+                hashmap_insert(m, "k", 1);
+                let s: String = json_stringify(42);
+                print s;
+            }
+            "#,
+        );
+        assert!(diags.is_empty(), "Unexpected diagnostics: {:?}", diags);
+    }
+
+    #[test]
+    fn test_scoped_borrow_release_and_immutable_field_assign() {
+        let ok_diags = analyze(
+            r#"
+            fn main() {
+                let mut x = 5;
+                if true {
+                    let r = &mut x;
+                    print *r;
+                }
+                x = 10;
+                print x;
+            }
+            "#,
+        );
+        assert!(ok_diags.is_empty(), "Scoped borrow should be released: {:?}", ok_diags);
+
+        let err_diags = analyze(
+            r#"
+            struct Point { x: Int, y: Int }
+            fn main() {
+                let p = Point { x: 1, y: 2 };
+                p.x = 3;
+            }
+            "#,
+        );
+        assert!(err_diags.iter().any(|d| d.machine_code == "MER0101"));
+    }
+
+    #[test]
+    fn test_missing_struct_field_and_unknown_enum_variant_in_match() {
+        let missing_field = analyze(
+            r#"
+            struct Point { x: Int, y: Int }
+            fn main() {
+                let p = Point { x: 1 };
+            }
+            "#,
+        );
+        assert!(missing_field.iter().any(|d| d.machine_code == "MER0143"));
+
+        let bad_variant = analyze(
+            r#"
+            fn main() {
+                let opt: Option<Int> = Option::Some(1);
+                let v = match opt {
+                    Option::Bogus => { 0 }
+                    Option::None => { 1 }
+                };
+                print v;
+            }
+            "#,
+        );
+        assert!(bad_variant.iter().any(|d| d.machine_code == "MER0173"));
+    }
+
+    #[test]
+    fn test_function_return_and_unsafe_state_do_not_leak() {
+        let diags = analyze(
+            r#"
+            fn f() -> Int { 1 }
+            return 2;
+            "#,
+        );
+        assert!(diags.iter().any(|d| d.machine_code == "MER0118"));
     }
 }

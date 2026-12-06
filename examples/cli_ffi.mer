@@ -1,0 +1,45 @@
+// End-to-end CLI Flag Parser + Native C Shared-Library FFI (VM & Cranelift AOT)
+// Run with:  meridian run --allow-ffi examples/cli_ffi.mer
+// Build AOT: meridian build --allow-ffi examples/cli_ffi.mer
+
+fn has_flag(args: [String], flag: String) -> Bool {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return true;
+        }
+    }
+    false
+}
+
+fn c_pow(base: Number, exp: Number) -> Result<Number, String> {
+    let lib_res = unsafe { dlopen("/usr/lib/libSystem.B.dylib") };
+    match lib_res {
+        Result::Ok(lib) => {
+            let fn_opt = unsafe { dlsym(lib, "pow", "f64,f64->f64") };
+            match fn_opt {
+                Option::Some(f) => {
+                    let q: VecDeque = vecdeque_new();
+                    vecdeque_push_back(q, base);
+                    vecdeque_push_back(q, exp);
+                    let val = unsafe { dlcall(f, q)? };
+                    Result::Ok(val)
+                }
+                Option::None => Result::Err("Symbol 'pow' not found"),
+            }
+        }
+        Result::Err(err) => Result::Err(err),
+    }
+}
+
+fn main() {
+    let args = ["--verbose", "--pow"];
+    assert(has_flag(args, "--pow"));
+    assert(has_flag(args, "--quiet") == false);
+
+    let res = c_pow(2.0, 10.0);
+    let val = res.unwrap_or(0.0);
+    assert(val == 1024.0);
+    print(val);
+}
+
+main();

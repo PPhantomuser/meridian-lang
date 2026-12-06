@@ -1,0 +1,53 @@
+// meridian-cli: Zero-boilerplate CLI flag parser & help generator.
+
+struct CliApp {
+    name: String,
+    version: String,
+    summary: String,
+}
+
+impl CliApp {
+    fn help_text(self) -> String {
+        self.name + " v" + self.version + " - " + self.summary
+    }
+}
+
+fn cli_has_flag(args: [String], flag: String) -> Bool {
+    let mut i: Int = 0;
+    while i < len(args) {
+        if args[i] == flag {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn cli_get_value(args: [String], key: String) -> Option<String> {
+    let mut i: Int = 0;
+    while i + 1 < len(args) {
+        if args[i] == key {
+            return Option::Some(args[i + 1]);
+        }
+        i = i + 1;
+    }
+    Option::None
+}
+
+#[test]
+fn test_meridian_cli_flags_and_help() {
+    let app = CliApp {
+        name: "mytool",
+        version: "0.2.0",
+        summary: "Fast Meridian CLI",
+    };
+    assert(string_contains(app.help_text(), "mytool v0.2.0"));
+
+    let args = ["--verbose", "--out", "dist"];
+    assert(cli_has_flag(args, "--verbose"));
+    assert(cli_has_flag(args, "--quiet") == false);
+    match cli_get_value(args, "--out") {
+        Option::Some(v) => { assert_eq(v, "dist"); }
+        Option::None => { assert(false); }
+    }
+}

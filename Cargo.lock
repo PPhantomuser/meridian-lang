@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "meridian_cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "flate2",
@@ -729,6 +729,7 @@ dependencies = [
  "meridian_lexer",
  "meridian_lint",
  "meridian_parser",
+ "meridian_runtime",
  "meridian_semantic",
  "meridian_stdlib",
  "meridian_vm",
@@ -753,6 +754,8 @@ name = "meridian_fmt"
 version = "0.1.0"
 dependencies = [
  "meridian_ast",
+ "meridian_lexer",
+ "meridian_parser",
 ]
 
 [[package]]
@@ -761,6 +764,8 @@ version = "0.1.0"
 dependencies = [
  "meridian_ast",
  "meridian_diagnostics",
+ "meridian_lexer",
+ "meridian_parser",
  "meridian_semantic",
 ]
 
@@ -777,6 +782,8 @@ version = "0.1.0"
 dependencies = [
  "meridian_ast",
  "meridian_diagnostics",
+ "meridian_lexer",
+ "meridian_parser",
  "meridian_semantic",
 ]
 
@@ -799,6 +806,8 @@ version = "0.1.0"
 dependencies = [
  "meridian_ast",
  "meridian_diagnostics",
+ "meridian_lexer",
+ "meridian_parser",
 ]
 
 [[package]]
@@ -806,6 +815,7 @@ name = "meridian_stdlib"
 version = "0.1.0"
 dependencies = [
  "libloading",
+ "meridian_ir",
  "meridian_vm",
  "serde_json",
 ]

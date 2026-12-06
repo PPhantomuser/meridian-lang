@@ -1,0 +1,18 @@
+# Meridian Language (llms.txt)
+> Statically-typed, compiled-first language (.mer) with VM + Cranelift AOT and runtime capability sandboxing.
+
+## CLI
+- `meridian new <name>` — Create project (`Meridian.toml` + `src/main.mer`)
+- `meridian check --ai-diagnostics <file.mer>` — Type-check with JSON diagnostics
+- `meridian run <file.mer>` — Execute in VM (`--allow-fs`, `--allow-net`, `--allow-run`, `--allow-ffi`, `--allow-all`)
+- `meridian build <file.mer>` — Compile native executable
+- `meridian test <file.mer>` — Run `#[test]` functions
+- `meridian fmt <file.mer>` / `meridian lint <file.mer>` / `meridian repl`
+
+## Core Syntax
+- `let x: Int = 1; let mut y: Number = 2.0; let s: String = "hi\n"; let b: Bool = true;`
+- `fn add(a: Int, b: Int) -> Int { a + b }`
+- `struct Point { x: Number, y: Number }` / `impl Point { fn sum(self) -> Number { self.x + self.y } }`
+- `enum Option<T> { Some(T), None }` / `enum Result<T, E> { Ok(T), Err(E) }`
+- `match val { Option::Some(v) => { v } Option::None => { 0 } }`
+- Builtins: `print`, `assert`, `assert_eq`, `len`, `array_push`, `array_pop`, `hashmap_new`, `hashmap_insert`, `hashmap_get`, `json_parse`, `json_stringify`, `env_var`, `env_args`, `time_now_ms`, `sleep_ms`, `math_sqrt`, `math_pow`, `math_floor`, `math_ceil`, `read_file`, `file_write`, `read_dir`.

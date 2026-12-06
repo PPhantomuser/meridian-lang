@@ -12,3 +12,8 @@ dummy_test.merid
 
 # Rust build artifacts
 target/
+
+# Local tooling, release bundles, and standalone book&skills site
+TOOLS/
+dist/
+book&skills/

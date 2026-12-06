@@ -1,6 +1,6 @@
 [package]
 name = "meridian_cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -20,6 +20,7 @@ meridian_ir = { path = "../ir" }
 meridian_vm = { path = "../vm" }
 meridian_fmt = { path = "../fmt" }
 meridian_stdlib = { path = "../stdlib" }
+meridian_runtime = { path = "../runtime" }
 meridian_backend_cranelift = { path = "../backend-cranelift" }
 meridian-lsp = { package = "meridian-lsp", path = "../lsp" }
 tar = "0.4.46"

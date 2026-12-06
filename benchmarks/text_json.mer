@@ -1,0 +1,21 @@
+// Text normalization + JSON payload benchmark (50,000 iterations)
+
+fn run_workload(n: Int) -> Int {
+    let mut total_len: Int = 0;
+    for i in 0..n {
+        let cleaned = "  meridian-service  ".trim();
+        let replaced = string_replace(cleaned, "-", "_");
+        let map: HashMap = hashmap_new();
+        hashmap_insert(map, "service", replaced);
+        hashmap_insert(map, "iter", i);
+        let payload = json_stringify(map);
+        total_len = total_len + payload.len();
+    }
+    total_len
+}
+
+fn main() {
+    print(run_workload(50000));
+}
+
+main();

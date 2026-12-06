@@ -203,6 +203,11 @@ impl JITCompiler {
                     let val = builder.use_var(Variable::new(*src));
                     builder.def_var(Variable::new(*dest), val);
                 }
+                Opcode::MakeClosure(_, _, _, _)
+                | Opcode::LoadCapture(_, _, _)
+                | Opcode::CallClosure(_, _, _, _) => {
+                    unimplemented!("Closures in JIT mode are not yet supported; use VM or AOT build");
+                }
                 Opcode::Neg(dest, src, is_float) => {
                     let val = builder.use_var(Variable::new(*src));
                     let res = if *is_float {
@@ -210,6 +215,20 @@ impl JITCompiler {
                     } else {
                         builder.ins().ineg(val)
                     };
+                    builder.def_var(Variable::new(*dest), res);
+                }
+                Opcode::CastInt(dest, src, from_float) => {
+                    let val = builder.use_var(Variable::new(*src));
+                    let res = if *from_float {
+                        builder.ins().fcvt_to_sint(types::I64, val)
+                    } else {
+                        val
+                    };
+                    builder.def_var(Variable::new(*dest), res);
+                }
+                Opcode::CastNumber(dest, src) => {
+                    let val = builder.use_var(Variable::new(*src));
+                    let res = builder.ins().fcvt_from_sint(types::F64, val);
                     builder.def_var(Variable::new(*dest), res);
                 }
                 Opcode::Add(dest, left, right, _) => {

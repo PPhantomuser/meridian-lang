@@ -1,0 +1,51 @@
+// End-to-end HTTP + JSON API Router & Response Builder (VM & Cranelift AOT)
+
+struct HttpResponse {
+    status: Int,
+    content_type: String,
+    body: String,
+}
+
+fn json_response(status: Int, body: String) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        content_type: "application/json",
+        body: body,
+    }
+}
+
+fn render_http(res: HttpResponse) -> String {
+    let status_line = if res.status == 200 {
+        "HTTP/1.1 200 OK\r\n"
+    } else {
+        "HTTP/1.1 404 Not Found\r\n"
+    };
+    status_line + "Content-Type: " + res.content_type + "\r\n\r\n" + res.body
+}
+
+fn handle_request(path: String) -> HttpResponse {
+    if path == "/health" {
+        let payload: HashMap = hashmap_new();
+        hashmap_insert(payload, "status", "ok");
+        hashmap_insert(payload, "runtime", "meridian-aot");
+        json_response(200, json_stringify(payload))
+    } else if path == "/version" {
+        let payload: HashMap = hashmap_new();
+        hashmap_insert(payload, "version", 2);
+        json_response(200, json_stringify(payload))
+    } else {
+        json_response(404, "{\"error\":\"not_found\"}")
+    }
+}
+
+fn main() {
+    let routes = ["/health", "/version", "/unknown"];
+    for i in 0..routes.len() {
+        let res = handle_request(routes[i]);
+        let raw = render_http(res);
+        assert(raw.contains("Content-Type: application/json"));
+        print(raw);
+    }
+}
+
+main();

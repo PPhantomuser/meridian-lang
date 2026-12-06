@@ -99,7 +99,7 @@ print "Hello from Meridian!";
 
 Run it using the Meridian CLI:
 ```bash
-cargo run --bin merid -- run hello.mer
+cargo run --bin meridian -- run hello.mer
 ```
 
 ---

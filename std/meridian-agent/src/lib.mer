@@ -1,0 +1,41 @@
+// meridian-agent: Typed AI tool-calling & MCP JSON-RPC helpers.
+
+struct ToolSpec {
+    name: String,
+    description: String,
+    capability: String,
+}
+
+impl ToolSpec {
+    fn to_json(self) -> String {
+        let obj: HashMap = hashmap_new();
+        hashmap_insert(obj, "name", self.name);
+        hashmap_insert(obj, "description", self.description);
+        hashmap_insert(obj, "capability", self.capability);
+        json_stringify(obj)
+    }
+}
+
+fn mcp_tool_result(id: Int, text: String) -> String {
+    let payload: HashMap = hashmap_new();
+    hashmap_insert(payload, "jsonrpc", "2.0");
+    hashmap_insert(payload, "id", id);
+    hashmap_insert(payload, "result", text);
+    json_stringify(payload)
+}
+
+#[test]
+fn test_meridian_agent_tool_and_mcp_json() {
+    let tool = ToolSpec {
+        name: "read_config",
+        description: "Reads config file safely",
+        capability: "--allow-fs",
+    };
+    let spec_json = tool.to_json();
+    assert(string_contains(spec_json, "read_config"));
+    assert(string_contains(spec_json, "--allow-fs"));
+
+    let rpc = mcp_tool_result(1, "ok");
+    assert(string_contains(rpc, "2.0"));
+    assert(string_contains(rpc, "ok"));
+}

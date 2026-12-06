@@ -156,7 +156,6 @@ fn test_borrow_elision_fail() {
 }
 
 #[test]
-#[ignore]
 fn test_async_await() {
     let output = Command::new("cargo")
         .current_dir(std::env::current_dir().unwrap().parent().unwrap().parent().unwrap())
@@ -201,7 +200,7 @@ fn test_kitchen_sink() {
 fn test_generic_trait_dispatch() {
     let output = Command::new("cargo")
         .current_dir(std::env::current_dir().unwrap().parent().unwrap().parent().unwrap())
-        .args(["run", "--bin", "meridian", "--", "run", "test_dispatch.mer"])
+        .args(["run", "--bin", "meridian", "--", "run", "examples/test_dispatch.mer"])
         .output()
         .expect("Failed to execute command");
     

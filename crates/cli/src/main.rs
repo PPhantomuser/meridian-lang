@@ -18,6 +18,7 @@ mod resolver;
 
 #[derive(ClapParser)]
 #[command(name = "meridian")]
+#[command(version)]
 #[command(about = "Meridian compiler and toolchain", long_about = None)]
 struct Cli {
     #[arg(long, global = true)]
@@ -40,6 +41,8 @@ enum Commands {
         #[arg(long)]
         allow_run: bool,
         #[arg(long)]
+        allow_ffi: bool,
+        #[arg(long)]
         allow_all: bool,
     },
 
@@ -52,6 +55,8 @@ enum Commands {
         allow_fs: bool,
         #[arg(long)]
         allow_run: bool,
+        #[arg(long)]
+        allow_ffi: bool,
         #[arg(long)]
         allow_all: bool,
     },
@@ -68,6 +73,8 @@ enum Commands {
         #[arg(long)]
         allow_run: bool,
         #[arg(long)]
+        allow_ffi: bool,
+        #[arg(long)]
         allow_all: bool,
     },
     Build {
@@ -79,10 +86,14 @@ enum Commands {
         #[arg(long)]
         allow_run: bool,
         #[arg(long)]
+        allow_ffi: bool,
+        #[arg(long)]
         allow_all: bool,
     },
     Audit,
     Lsp,
+    New { name: String },
+    Repl,
     Pkg {
         #[command(subcommand)]
         cmd: PkgCommands,
@@ -102,19 +113,19 @@ fn print_diagnostics(diagnostics: &[Diagnostic], ai_mode: bool) {
         eprintln!("{}", json);
     } else {
         for diag in diagnostics {
-            let cat = match diag.category {
-                DiagnosticCategory::Lexical => "Lexical Error",
-                DiagnosticCategory::Syntax => "Syntax Error",
-                DiagnosticCategory::Semantic => "Semantic Error",
-                DiagnosticCategory::Type => "Type Error",
-                DiagnosticCategory::Lint => "Lint Warning",
-            };
-            eprintln!("{}: [{}] {}", cat, diag.machine_code, diag.message);
-            if let Some(sugg) = &diag.suggestion {
-                eprintln!("  Suggestion: {}", sugg);
-            }
+            eprintln!("{}", diag.render(None, None));
         }
     }
+}
+
+fn resolve_entry_file(dir: &Path, prefer_lib: bool) -> Option<PathBuf> {
+    let candidates = if prefer_lib {
+        ["lib.mer", "main.mer", "lib.mr", "main.mr"]
+    } else {
+        ["main.mer", "lib.mer", "main.mr", "lib.mr"]
+    };
+    let src = dir.join("src");
+    candidates.into_iter().map(|f| src.join(f)).find(|p| p.exists())
 }
 
 fn load_module(
@@ -189,7 +200,7 @@ fn load_module(
                     import_path.hash(&mut hasher);
                     hasher.finish()
                 };
-                let cached_file = cache_dir.join(format!("{:016x}.mr", hash));
+                let cached_file = cache_dir.join(format!("{:016x}.mer", hash));
                 if !cached_file.exists() {
                     match ureq::get(&import_path).call() {
                         Ok(response) => {
@@ -217,15 +228,11 @@ fn load_module(
                 if !next_path.exists() {
                     if let Some(paths) = resolved_paths {
                         if let Some(dep_path) = paths.get(&import_path) {
-                            let lib_path = dep_path.join("src").join("lib.mr");
-                            let main_path = dep_path.join("src").join("main.mr");
-                            if lib_path.exists() {
-                                next_path = lib_path;
-                            } else if main_path.exists() {
-                                next_path = main_path;
+                            if let Some(entry) = resolve_entry_file(dep_path, true) {
+                                next_path = entry;
                             } else {
                                 diagnostics.push(Diagnostic::new(
-                                    format!("Could not find src/lib.mr or src/main.mr in dependency '{}'", import_path),
+                                    format!("Could not find src/lib.mer or src/main.mer in dependency '{}'", import_path),
                                     "MER0203".to_string(),
                                     span,
                                     DiagnosticCategory::Semantic,
@@ -293,6 +300,17 @@ fn main() {
         }
         Commands::Lsp => {
             meridian_lsp::run_server();
+        }
+        Commands::New { name } => {
+            if let Err(e) = scaffold_project(name) {
+                eprintln!("Error creating project '{}': {}", name, e);
+                std::process::exit(1);
+            }
+            println!("Created Meridian project '{}'", name);
+            println!("  cd {} && meridian run", name);
+        }
+        Commands::Repl => {
+            run_repl();
         }
         Commands::Pkg { cmd } => {
             match cmd {
@@ -375,7 +393,7 @@ fn main() {
                 }
             }
         }
-        Commands::Build { file, allow_net, allow_fs, allow_run, allow_all } => {
+        Commands::Build { file, allow_net, allow_fs, allow_run, allow_ffi, allow_all } => {
             let mut visited = HashSet::new();
             let mut diagnostics = Vec::new();
             
@@ -393,14 +411,10 @@ fn main() {
                     let result = resolver::solve(&current_dir, &manifest, false);
                     resolved_paths_map = Some(result.resolved_paths);
                     
-                    let main_path = current_dir.join("src").join("main.mr");
-                    let lib_path = current_dir.join("src").join("lib.mr");
-                    if main_path.exists() {
-                        entry_file = main_path;
-                    } else if lib_path.exists() {
-                        entry_file = lib_path;
+                    if let Some(entry) = resolve_entry_file(&current_dir, false) {
+                        entry_file = entry;
                     } else {
-                        eprintln!("Error: Neither src/main.mr nor src/lib.mr found in package");
+                        eprintln!("Error: Neither src/main.mer nor src/lib.mer found in package");
                         std::process::exit(1);
                     }
                 } else {
@@ -421,6 +435,7 @@ fn main() {
                 if *allow_net { analyzer.capabilities.insert("--allow-net".to_string()); }
                 if *allow_fs { analyzer.capabilities.insert("--allow-fs".to_string()); }
                 if *allow_run { analyzer.capabilities.insert("--allow-run".to_string()); }
+                if *allow_ffi { analyzer.capabilities.insert("--allow-ffi".to_string()); }
                 if *allow_all { analyzer.capabilities.insert("--allow-all".to_string()); }
                 analyzer.analyze_program(&program);
 
@@ -447,10 +462,39 @@ fn main() {
                 let bin_path = entry_file.with_extension("");
                 let c_runtime_path = entry_file.with_file_name("meridian_runtime.c");
                 fs::write(&obj_path, object_bytes).unwrap();
-                
-                let runtime_c = r#"
+
+                let runtime_lib = std::env::current_exe().ok().and_then(|exe| {
+                    let dir = exe.parent()?;
+                    [
+                        dir.join("libmeridian_runtime.a"),
+                        dir.parent().map(|p| p.join("libmeridian_runtime.a")).unwrap_or_default(),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                });
+
+                let mut cc_cmd = std::process::Command::new("cc");
+                cc_cmd.arg(&obj_path);
+
+                if let Some(lib_path) = runtime_lib {
+                    let entry_c = r#"
+int main(int argc, char** argv) {
+    extern int meridian_main();
+    return meridian_main();
+}
+"#;
+                    fs::write(&c_runtime_path, entry_c).unwrap();
+                    cc_cmd.arg(&c_runtime_path).arg(lib_path);
+                } else {
+                    let runtime_c = r#"
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+
+void* meridian_alloc(size_t size) {
+    return calloc(1, size > 0 ? size : 1);
+}
+
 void print_f64(double val) {
     printf("%g\n", val);
 }
@@ -468,12 +512,12 @@ int main(int argc, char** argv) {
     return meridian_main();
 }
 "#;
-                fs::write(&c_runtime_path, runtime_c).unwrap();
-                
+                    fs::write(&c_runtime_path, runtime_c).unwrap();
+                    cc_cmd.arg(&c_runtime_path);
+                }
+
                 // Link with system cc
-                let status = std::process::Command::new("cc")
-                    .arg(&obj_path)
-                    .arg(&c_runtime_path)
+                let status = cc_cmd
                     .arg("-o")
                     .arg(&bin_path)
                     .status()
@@ -490,7 +534,7 @@ int main(int argc, char** argv) {
                 std::process::exit(1);
             }
         }
-        Commands::Run { file, release, allow_net, allow_fs, allow_run, allow_all } => {
+        Commands::Run { file, release, allow_net, allow_fs, allow_run, allow_ffi, allow_all } => {
             let mut visited = HashSet::new();
             let mut diagnostics = Vec::new();
             
@@ -519,14 +563,10 @@ int main(int argc, char** argv) {
                             }
                             resolved_paths_map = Some(result.resolved_paths);
                             
-                            let main_path = current_dir.join("src").join("main.mr");
-                            let lib_path = current_dir.join("src").join("lib.mr");
-                            if main_path.exists() {
-                                entry_file = main_path;
-                            } else if lib_path.exists() {
-                                entry_file = lib_path;
+                            if let Some(entry) = resolve_entry_file(&current_dir, false) {
+                                entry_file = entry;
                             } else {
-                                eprintln!("Error: Neither src/main.mr nor src/lib.mr found in package");
+                                eprintln!("Error: Neither src/main.mer nor src/lib.mer found in package");
                                 std::process::exit(1);
                             }
                         }
@@ -554,6 +594,7 @@ int main(int argc, char** argv) {
             if *allow_net { semantic.capabilities.insert("--allow-net".to_string()); }
             if *allow_fs { semantic.capabilities.insert("--allow-fs".to_string()); }
             if *allow_run { semantic.capabilities.insert("--allow-run".to_string()); }
+            if *allow_ffi { semantic.capabilities.insert("--allow-ffi".to_string()); }
             if *allow_all { semantic.capabilities.insert("--allow-all".to_string()); }
             semantic.analyze_program(&program);
             
@@ -573,7 +614,13 @@ int main(int argc, char** argv) {
                 jit.compile_and_run(&program_ir);
             } else {
                 let mut vm = VM::new();
-                meridian_stdlib::register_all(&mut vm);
+                let caps = meridian_stdlib::RuntimeCapabilities {
+                    allow_fs: *allow_fs || *allow_all,
+                    allow_net: *allow_net || *allow_all,
+                    allow_run: *allow_run || *allow_all,
+                    allow_ffi: *allow_ffi || *allow_all,
+                };
+                meridian_stdlib::register_with_capabilities(&mut vm, caps);
                 if let Err(e) = vm.run(&program_ir) {
                     eprintln!("Runtime Error: {}", e.message);
                     eprintln!("Stack Trace:");
@@ -597,7 +644,7 @@ int main(int argc, char** argv) {
             let json = serde_json::to_string_pretty(&program.unwrap()).unwrap();
             println!("{}", json);
         }
-        Commands::Check { file, allow_net, allow_fs, allow_run, allow_all } => {
+        Commands::Check { file, allow_net, allow_fs, allow_run, allow_ffi, allow_all } => {
             let mut visited = HashSet::new();
             let mut diagnostics = Vec::new();
             let program = load_module(Path::new(file), &mut visited, &mut diagnostics, None);
@@ -613,6 +660,7 @@ int main(int argc, char** argv) {
             if *allow_net { semantic.capabilities.insert("--allow-net".to_string()); }
             if *allow_fs { semantic.capabilities.insert("--allow-fs".to_string()); }
             if *allow_run { semantic.capabilities.insert("--allow-run".to_string()); }
+            if *allow_ffi { semantic.capabilities.insert("--allow-ffi".to_string()); }
             if *allow_all { semantic.capabilities.insert("--allow-all".to_string()); }
             semantic.analyze_program(&program);
             
@@ -677,13 +725,13 @@ int main(int argc, char** argv) {
                 println!("[]");
             }
         }
-        Commands::Test { file, workspace, allow_net, allow_fs, allow_run, allow_all } => {
+        Commands::Test { file, workspace, allow_net, allow_fs, allow_run, allow_ffi, allow_all } => {
             let mut visited = HashSet::new();
             let mut diagnostics = Vec::new();
             let mut test_programs = Vec::new();
 
             if *workspace {
-                // Find all .merid files in current directory and subdirectories
+                // Find all .mer files in current directory and subdirectories
                 let mut dirs = vec![PathBuf::from(".")];
                 while let Some(dir) = dirs.pop() {
                     if let Ok(entries) = fs::read_dir(dir) {
@@ -725,6 +773,7 @@ int main(int argc, char** argv) {
                 if *allow_net { semantic.capabilities.insert("--allow-net".to_string()); }
                 if *allow_fs { semantic.capabilities.insert("--allow-fs".to_string()); }
                 if *allow_run { semantic.capabilities.insert("--allow-run".to_string()); }
+                if *allow_ffi { semantic.capabilities.insert("--allow-ffi".to_string()); }
                 if *allow_all { semantic.capabilities.insert("--allow-all".to_string()); }
                 semantic.analyze_program(&program);
                 
@@ -764,7 +813,13 @@ int main(int argc, char** argv) {
                         test_ir.main_chunk = chunk.clone();
                         
                         let mut vm = VM::new();
-                        meridian_stdlib::register_all(&mut vm);
+                        let caps = meridian_stdlib::RuntimeCapabilities {
+                            allow_fs: *allow_fs || *allow_all,
+                            allow_net: *allow_net || *allow_all,
+                            allow_run: *allow_run || *allow_all,
+                            allow_ffi: *allow_ffi || *allow_all,
+                        };
+                        meridian_stdlib::register_with_capabilities(&mut vm, caps);
                         let result = vm.run(&test_ir);
 
                         for (func, ips) in vm.coverage {
@@ -814,5 +869,134 @@ int main(int argc, char** argv) {
             }
         }
 
+    }
+}
+
+fn scaffold_project(name: &str) -> Result<(), String> {
+    if !resolver::registry::is_valid_package_name(name) {
+        return Err("Invalid project name (use alphanumeric, '-', or '_')".to_string());
+    }
+    let root = Path::new(name);
+    if root.exists() {
+        return Err(format!("Directory '{}' already exists", name));
+    }
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+
+    let manifest = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+        name
+    );
+    fs::write(root.join("Meridian.toml"), manifest).map_err(|e| e.to_string())?;
+    fs::write(
+        src_dir.join("main.mer"),
+        "fn main() {\n    print \"Hello from Meridian!\";\n}\n\nmain();\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(root.join(".gitignore"), "target/\n*.o\nmeridian_runtime.c\n")
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_repl() {
+    use std::io::{self, Write};
+    println!("Meridian v0.1.0 REPL (type :help for commands, :quit to exit)");
+    let mut history = String::new();
+    let stdin = io::stdin();
+    let mut line = String::new();
+
+    loop {
+        print!("meridian> ");
+        let _ = io::stdout().flush();
+        line.clear();
+        match stdin.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("Read error: {}", e);
+                break;
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            ":quit" | ":exit" => break,
+            ":clear" => {
+                history.clear();
+                println!("Session cleared.");
+                continue;
+            }
+            ":help" => {
+                println!("Commands: :help, :clear, :quit, :exit");
+                continue;
+            }
+            _ => {}
+        }
+
+        let mut candidate = history.clone();
+        candidate.push_str(trimmed);
+        candidate.push('\n');
+
+        let mut parser = Parser::new(Lexer::new(&candidate));
+        let mut program = parser.parse_program();
+        if !parser.diagnostics.is_empty() {
+            print_diagnostics(&parser.diagnostics, false);
+            continue;
+        }
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.analyze_program(&program);
+        if !analyzer.diagnostics.is_empty() {
+            print_diagnostics(&analyzer.diagnostics, false);
+            continue;
+        }
+
+        program.statements.extend(analyzer.get_monomorphized_statements());
+        let struct_layouts = analyzer.get_struct_layouts();
+        let enum_layouts = analyzer.get_enum_layouts();
+        let compiler = Compiler::new(
+            analyzer.type_map,
+            analyzer.resolved_names,
+            analyzer.auto_borrows,
+            struct_layouts,
+            enum_layouts,
+        );
+        let program_ir = compiler.compile(&program);
+        let mut vm = VM::new();
+        meridian_stdlib::register_all(&mut vm);
+        match vm.run(&program_ir) {
+            Ok(()) => {
+                if trimmed.starts_with("let ")
+                    || trimmed.starts_with("fn ")
+                    || trimmed.starts_with("struct ")
+                    || trimmed.starts_with("enum ")
+                {
+                    history = candidate;
+                }
+            }
+            Err(e) => eprintln!("Runtime Error: {}", e.message),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scaffold_project_creates_mer_layout() {
+        let tmp = std::env::temp_dir().join("meridian_new_test_proj");
+        let _ = fs::remove_dir_all(&tmp);
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(std::env::temp_dir()).unwrap();
+        let res = scaffold_project("meridian_new_test_proj");
+        std::env::set_current_dir(prev).unwrap();
+
+        assert!(res.is_ok(), "scaffold failed: {:?}", res);
+        assert!(tmp.join("Meridian.toml").exists());
+        assert!(tmp.join("src").join("main.mer").exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

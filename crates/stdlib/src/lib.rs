@@ -2,10 +2,36 @@
 use meridian_vm::{Value, VM};
 use std::fs;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RuntimeCapabilities {
+    pub allow_fs: bool,
+    pub allow_net: bool,
+    pub allow_run: bool,
+    pub allow_ffi: bool,
+}
+
+impl RuntimeCapabilities {
+    pub fn allow_all() -> Self {
+        Self {
+            allow_fs: true,
+            allow_net: true,
+            allow_run: true,
+            allow_ffi: true,
+        }
+    }
+}
+
 pub fn register_all(vm: &mut VM) {
+    register_with_capabilities(vm, RuntimeCapabilities::allow_all());
+}
+
+pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
     vm.register_native_function(
         "read_file",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'read_file' requires --allow-fs".to_string());
+            }
             if args.len() != 1 {
                 return Value::Error("read_file expects exactly 1 argument".to_string());
             }
@@ -15,7 +41,7 @@ pub fn register_all(vm: &mut VM) {
                     Err(e) => Value::Enum(1, vec![Value::String(e.to_string())]),
                 }
             } else {
-                return Value::Error("read_file expects a String argument".to_string());
+                Value::Error("read_file expects a String argument".to_string())
             }
         }),
     );
@@ -51,24 +77,24 @@ pub fn register_all(vm: &mut VM) {
         }),
     );
 
-    vm.register_native_function(
-        "hashmap_insert",
-        Box::new(|args: &[Value]| {
-            if args.len() != 3 {
-                return Value::Error("hashmap_insert expects 3 arguments (map, key, value)".to_string());
-            }
-            if let Value::NativeObject(_, obj) = &args[0] {
-                if let Value::String(key) = &args[1] {
-                    let mut guard = obj.lock().unwrap();
-                    if let Some(map) = guard.downcast_mut::<std::collections::HashMap<String, Value>>() {
-                        map.insert(key.clone(), args[2].clone());
-                        return Value::Null;
-                    }
+    let hm_insert_impl = |args: &[Value]| -> Value {
+        if args.len() != 3 {
+            return Value::Error("hashmap_insert expects 3 arguments (map, key, value)".to_string());
+        }
+        if let Value::NativeObject(_, obj) = &args[0] {
+            if let Value::String(key) = &args[1] {
+                let mut guard = obj.lock().unwrap();
+                if let Some(map) = guard.downcast_mut::<std::collections::HashMap<String, Value>>() {
+                    map.insert(key.clone(), args[2].clone());
+                    return Value::Null;
                 }
             }
-            return Value::Error("Invalid arguments to hashmap_insert".to_string());
-        }),
-    );
+        }
+        Value::Error("Invalid arguments to hashmap_insert".to_string())
+    };
+    vm.register_native_function("hashmap_insert", Box::new(hm_insert_impl));
+    vm.register_native_function("hashmap_insert_str", Box::new(hm_insert_impl));
+    vm.register_native_function("hashmap_insert_int", Box::new(hm_insert_impl));
 
     vm.register_native_function(
         "hashmap_get",
@@ -213,23 +239,20 @@ pub fn register_all(vm: &mut VM) {
         "json_stringify",
         Box::new(|args: &[Value]| {
             if args.len() != 1 {
-                return Value::Error("json_stringify expects 1 argument (json_object)".to_string());
+                return Value::Error("json_stringify expects 1 argument".to_string());
             }
-            if let Value::NativeObject(_, obj) = &args[0] {
-                let guard = obj.lock().unwrap();
-                if let Some(val) = guard.downcast_ref::<serde_json::Value>() {
-                    let s = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
-                    return Value::String(s);
-                }
-            }
-            return Value::Error("json_stringify expects a json object".to_string());
+            let json_val = value_to_json(&args[0]);
+            Value::String(serde_json::to_string(&json_val).unwrap_or_else(|_| "null".to_string()))
         }),
     );
 
     // --- std::net ---
     vm.register_native_function(
         "tcp_bind",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'tcp_bind' requires --allow-net".to_string());
+            }
             if args.len() != 1 {
                 return Value::Error("tcp_bind expects 1 argument (address)".to_string());
             }
@@ -250,7 +273,10 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "tcp_accept",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'tcp_accept' requires --allow-net".to_string());
+            }
             if args.len() != 1 {
                 return Value::Error("tcp_accept expects 1 argument (listener)".to_string());
             }
@@ -276,8 +302,11 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "tcp_read",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
             use std::io::Read;
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'tcp_read' requires --allow-net".to_string());
+            }
             if args.len() != 1 {
                 return Value::Error("tcp_read expects 1 argument (stream)".to_string());
             }
@@ -305,8 +334,11 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "tcp_write",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
             use std::io::Write;
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'tcp_write' requires --allow-net".to_string());
+            }
             if args.len() != 2 {
                 return Value::Error("tcp_write expects 2 arguments (stream, data)".to_string());
             }
@@ -335,7 +367,10 @@ pub fn register_all(vm: &mut VM) {
     // --- std::fs (extended) ---
     vm.register_native_function(
         "file_write",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'file_write' requires --allow-fs".to_string());
+            }
             if args.len() != 2 {
                 return Value::Error("file_write expects 2 arguments (path, content)".to_string());
             }
@@ -352,8 +387,11 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "file_append",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
             use std::io::Write;
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'file_append' requires --allow-fs".to_string());
+            }
             if args.len() != 2 {
                 return Value::Error("file_append expects 2 arguments (path, content)".to_string());
             }
@@ -375,7 +413,10 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "file_delete",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'file_delete' requires --allow-fs".to_string());
+            }
             if args.len() != 1 {
                 return Value::Error("file_delete expects 1 argument (path)".to_string());
             }
@@ -392,7 +433,10 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "file_exists",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'file_exists' requires --allow-fs".to_string());
+            }
             if args.len() != 1 {
                 return Value::Error("file_exists expects 1 argument (path)".to_string());
             }
@@ -407,7 +451,10 @@ pub fn register_all(vm: &mut VM) {
     // --- std::process ---
     vm.register_native_function(
         "process_output",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_run {
+                return Value::Error("PermissionDenied: 'process_output' requires --allow-run".to_string());
+            }
             if args.len() != 2 {
                 return Value::Error("process_output expects 2 arguments (command, vecdeque_args)".to_string());
             }
@@ -444,7 +491,10 @@ pub fn register_all(vm: &mut VM) {
     // --- FFI (Foreign Function Interface) ---
     vm.register_native_function(
         "dlopen",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_ffi {
+                return Value::Error("PermissionDenied: 'dlopen' requires --allow-ffi".to_string());
+            }
             if args.len() != 1 {
                 return Value::Error("dlopen expects 1 argument (path)".to_string());
             }
@@ -465,7 +515,10 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "dlsym",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_ffi {
+                return Value::Error("PermissionDenied: 'dlsym' requires --allow-ffi".to_string());
+            }
             if args.len() != 3 {
                 return Value::Error("dlsym expects 3 arguments (library, symbol_name, signature)".to_string());
             }
@@ -504,7 +557,10 @@ pub fn register_all(vm: &mut VM) {
 
     vm.register_native_function(
         "dlcall",
-        Box::new(|args: &[Value]| {
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_ffi {
+                return Value::Error("PermissionDenied: 'dlcall' requires --allow-ffi".to_string());
+            }
             if args.len() != 2 {
                 return Value::Error("dlcall expects 2 arguments (function, vecdeque_args)".to_string());
             }
@@ -606,6 +662,303 @@ pub fn register_all(vm: &mut VM) {
             }
         }),
     );
+
+    vm.register_native_function(
+        "string_trim",
+        Box::new(|args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("string_trim expects 1 argument (String)".to_string());
+            }
+            if let Value::String(s) = &args[0] {
+                Value::String(s.trim().to_string())
+            } else {
+                Value::Error("string_trim expects a String argument".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "string_replace",
+        Box::new(|args: &[Value]| {
+            if args.len() != 3 {
+                return Value::Error("string_replace expects 3 arguments (s, from, to)".to_string());
+            }
+            if let (Value::String(s), Value::String(from), Value::String(to)) = (&args[0], &args[1], &args[2]) {
+                Value::String(s.replace(from, to))
+            } else {
+                Value::Error("string_replace arguments must be Strings".to_string())
+            }
+        }),
+    );
+
+    let assert_eq_impl = |args: &[Value]| -> Value {
+        if args.len() != 2 {
+            return Value::Error("assert_eq expects 2 arguments".to_string());
+        }
+        if args[0] == args[1] {
+            Value::Null
+        } else {
+            Value::Error(format!("Assertion failed: {:?} != {:?}", args[0], args[1]))
+        }
+    };
+    vm.register_native_function("assert_eq", Box::new(assert_eq_impl));
+    vm.register_native_function("assert_eq_str", Box::new(assert_eq_impl));
+
+    vm.register_native_function(
+        "string_concat",
+        Box::new(|args: &[Value]| {
+            if let (Some(Value::String(a)), Some(Value::String(b))) = (args.first(), args.get(1)) {
+                Value::String(format!("{}{}", a, b))
+            } else {
+                Value::Error("string_concat expects 2 Strings".to_string())
+            }
+        }),
+    );
+    vm.register_native_function(
+        "string_eq",
+        Box::new(|args: &[Value]| {
+            if let (Some(Value::String(a)), Some(Value::String(b))) = (args.first(), args.get(1)) {
+                Value::Bool(a == b)
+            } else {
+                Value::Error("string_eq expects 2 Strings".to_string())
+            }
+        }),
+    );
+    vm.register_native_function(
+        "string_ne",
+        Box::new(|args: &[Value]| {
+            if let (Some(Value::String(a)), Some(Value::String(b))) = (args.first(), args.get(1)) {
+                Value::Bool(a != b)
+            } else {
+                Value::Error("string_ne expects 2 Strings".to_string())
+            }
+        }),
+    );
+
+    let len_impl = |args: &[Value]| -> Value {
+        if args.len() != 1 {
+            return Value::Error("len expects 1 argument".to_string());
+        }
+        match &args[0] {
+            Value::String(s) => Value::Int(s.len() as i64),
+            Value::Array(arr) => Value::Int(arr.lock().unwrap().len() as i64),
+            Value::NativeObject(tag, obj) => {
+                let guard = obj.lock().unwrap();
+                match tag.as_str() {
+                    "HashMap" => Value::Int(guard.downcast_ref::<std::collections::HashMap<String, Value>>().map(|m| m.len()).unwrap_or(0) as i64),
+                    "HashSet" => Value::Int(guard.downcast_ref::<std::collections::HashSet<String>>().map(|s| s.len()).unwrap_or(0) as i64),
+                    "VecDeque" => Value::Int(guard.downcast_ref::<std::collections::VecDeque<Value>>().map(|d| d.len()).unwrap_or(0) as i64),
+                    _ => Value::Error(format!("len unsupported for NativeObject '{}'", tag)),
+                }
+            }
+            _ => Value::Error("len expects a String, Array, or collection".to_string()),
+        }
+    };
+    vm.register_native_function("len", Box::new(len_impl));
+    vm.register_native_function("array_len", Box::new(len_impl));
+    vm.register_native_function("string_len", Box::new(len_impl));
+
+    vm.register_native_function(
+        "array_push",
+        Box::new(|args: &[Value]| {
+            if args.len() != 2 {
+                return Value::Error("array_push expects 2 arguments (array, value)".to_string());
+            }
+            if let Value::Array(arr) = &args[0] {
+                arr.lock().unwrap().push(args[1].clone());
+                Value::Null
+            } else {
+                Value::Error("array_push expects an Array as first argument".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "array_pop",
+        Box::new(|args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("array_pop expects 1 argument (array)".to_string());
+            }
+            if let Value::Array(arr) = &args[0] {
+                match arr.lock().unwrap().pop() {
+                    Some(v) => Value::Enum(0, vec![v]),
+                    None => Value::Enum(1, vec![]),
+                }
+            } else {
+                Value::Error("array_pop expects an Array".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "read_dir",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'read_dir' requires --allow-fs".to_string());
+            }
+            if args.len() != 1 {
+                return Value::Error("read_dir expects 1 argument (path)".to_string());
+            }
+            if let Value::String(path) = &args[0] {
+                match fs::read_dir(path) {
+                    Ok(entries) => {
+                        let mut out = Vec::new();
+                        for e in entries.flatten() {
+                            out.push(Value::String(e.path().to_string_lossy().into_owned()));
+                        }
+                        Value::Enum(0, vec![Value::Array(std::sync::Arc::new(std::sync::Mutex::new(out)))])
+                    }
+                    Err(e) => Value::Enum(1, vec![Value::String(e.to_string())]),
+                }
+            } else {
+                Value::Error("read_dir expects a String path".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "env_var",
+        Box::new(|args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("env_var expects 1 argument (key)".to_string());
+            }
+            if let Value::String(key) = &args[0] {
+                match std::env::var(key) {
+                    Ok(v) => Value::Enum(0, vec![Value::String(v)]),
+                    Err(_) => Value::Enum(1, vec![]),
+                }
+            } else {
+                Value::Error("env_var expects a String key".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "env_args",
+        Box::new(|args: &[Value]| {
+            if !args.is_empty() {
+                return Value::Error("env_args expects 0 arguments".to_string());
+            }
+            let cli_args: Vec<Value> = std::env::args().map(Value::String).collect();
+            Value::Array(std::sync::Arc::new(std::sync::Mutex::new(cli_args)))
+        }),
+    );
+
+    vm.register_native_function(
+        "time_now_ms",
+        Box::new(|args: &[Value]| {
+            if !args.is_empty() {
+                return Value::Error("time_now_ms expects 0 arguments".to_string());
+            }
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            Value::Int(ms)
+        }),
+    );
+
+    vm.register_native_function(
+        "sleep_ms",
+        Box::new(|args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("sleep_ms expects 1 argument (Int)".to_string());
+            }
+            if let Value::Int(ms) = args[0] {
+                if ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                }
+                Value::Null
+            } else {
+                Value::Error("sleep_ms expects an Int".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "math_sqrt",
+        Box::new(|args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("math_sqrt expects 1 argument (Number)".to_string());
+            }
+            if let Value::Number(x) = args[0] {
+                Value::Number(x.sqrt())
+            } else {
+                Value::Error("math_sqrt expects a Number".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "math_pow",
+        Box::new(|args: &[Value]| {
+            if args.len() != 2 {
+                return Value::Error("math_pow expects 2 arguments (Number, Number)".to_string());
+            }
+            if let (Value::Number(b), Value::Number(e)) = (&args[0], &args[1]) {
+                Value::Number(b.powf(*e))
+            } else {
+                Value::Error("math_pow expects two Numbers".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "math_floor",
+        Box::new(|args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("math_floor expects 1 argument (Number)".to_string());
+            }
+            if let Value::Number(x) = args[0] {
+                Value::Number(x.floor())
+            } else {
+                Value::Error("math_floor expects a Number".to_string())
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "math_ceil",
+        Box::new(|args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("math_ceil expects 1 argument (Number)".to_string());
+            }
+            if let Value::Number(x) = args[0] {
+                Value::Number(x.ceil())
+            } else {
+                Value::Error("math_ceil expects a Number".to_string())
+            }
+        }),
+    );
+}
+
+fn value_to_json(val: &Value) -> serde_json::Value {
+    match val {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::json!(i),
+        Value::Number(n) => serde_json::json!(n),
+        Value::String(s) => serde_json::Value::String(s.clone()),
+        Value::Array(arr) => {
+            let guard = arr.lock().unwrap();
+            serde_json::Value::Array(guard.iter().map(value_to_json).collect())
+        }
+        Value::NativeObject(_, obj) => {
+            let guard = obj.lock().unwrap();
+            if let Some(v) = guard.downcast_ref::<serde_json::Value>() {
+                v.clone()
+            } else if let Some(map) = guard.downcast_ref::<std::collections::HashMap<String, Value>>() {
+                let mut out = serde_json::Map::new();
+                for (k, v) in map {
+                    out.insert(k.clone(), value_to_json(v));
+                }
+                serde_json::Value::Object(out)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        _ => serde_json::Value::String(format!("{}", val)),
+    }
 }
 
 pub struct FFIFunction {
@@ -615,3 +968,67 @@ pub struct FFIFunction {
 
 unsafe impl Send for FFIFunction {}
 unsafe impl Sync for FFIFunction {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_ir::{Chunk, ConstValue, Opcode, ProgramIR};
+
+    #[test]
+    fn test_runtime_capabilities_block_unauthorized_calls() {
+        let mut vm = VM::new();
+        register_with_capabilities(&mut vm, RuntimeCapabilities::default());
+
+        for (fn_name, arg_count, args) in [
+            ("read_file", 1, vec![ConstValue::String("Cargo.toml".to_string())]),
+            ("tcp_bind", 1, vec![ConstValue::String("127.0.0.1:0".to_string())]),
+            ("dlopen", 1, vec![ConstValue::String("libc.dylib".to_string())]),
+        ] {
+            let mut instructions = Vec::new();
+            for (i, _) in args.iter().enumerate() {
+                instructions.push(Opcode::LoadConst(i, i));
+            }
+            instructions.push(Opcode::Call(arg_count, fn_name.to_string(), 0, arg_count));
+            let ir = ProgramIR {
+                main_chunk: Chunk { constants: args, instructions },
+                ..Default::default()
+            };
+            let err = vm.run(&ir).unwrap_err();
+            assert!(err.message.contains("PermissionDenied"), "Expected PermissionDenied for {}, got: {}", fn_name, err.message);
+        }
+    }
+
+    #[test]
+    fn test_new_dsa_and_math_stdlib_functions() {
+        let mut vm = VM::new();
+        register_all(&mut vm);
+
+        let ir = ProgramIR {
+            main_chunk: Chunk {
+                constants: vec![
+                    ConstValue::Int(10),
+                    ConstValue::Int(20),
+                    ConstValue::Int(2),
+                    ConstValue::Number(9.0),
+                    ConstValue::Number(3.0),
+                ],
+                instructions: vec![
+                    Opcode::LoadConst(0, 0),
+                    Opcode::MakeArray(1, 0, 1),
+                    Opcode::LoadConst(2, 1),
+                    Opcode::Call(3, "array_push".to_string(), 1, 2),
+                    Opcode::Call(4, "len".to_string(), 1, 1),
+                    Opcode::LoadConst(5, 2),
+                    Opcode::Eq(6, 4, 5, false),
+                    Opcode::Call(7, "assert".to_string(), 6, 1),
+                    Opcode::LoadConst(8, 3),
+                    Opcode::Call(9, "math_sqrt".to_string(), 8, 1),
+                    Opcode::LoadConst(10, 4),
+                    Opcode::Call(11, "assert_eq".to_string(), 9, 2),
+                ],
+            },
+            ..Default::default()
+        };
+        assert!(vm.run(&ir).is_ok());
+    }
+}

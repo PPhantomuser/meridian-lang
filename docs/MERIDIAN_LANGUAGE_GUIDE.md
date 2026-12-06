@@ -16,31 +16,31 @@ Meridian bridges the gap between Python's high-level ergonomics and Rust's low-l
 
 ## 2. Toolchain & Usage
 
-Meridian ships as a unified binary (`merid`).
+Meridian ships as a unified binary (`meridian`).
 
 ### Running Code
 To run a `.mer` file through the Virtual Machine:
 ```bash
-cargo run --bin merid -- run path/to/script.mr
+cargo run --bin meridian -- run path/to/script.mer
 ```
 
-To natively AOT-compile and run a `.mer` file using the Cranelift backend:
+To natively AOT-compile a `.mer` file using the Cranelift backend:
 ```bash
-cargo run --bin merid -- run --release path/to/script.mr
+cargo run --bin meridian -- build path/to/script.mer
 ```
 
 ### Static Analysis
 To type-check a file without executing it (AI agents should use this to validate generated code!):
 ```bash
-cargo run --bin merid -- check path/to/script.mr
+cargo run --bin meridian -- check path/to/script.mer
 ```
 *(If errors exist, the CLI will output a structured JSON array of `Diagnostic` objects.)*
 
 ### Formatting & Linting
 Meridian uses zero-configuration tools. All code must be formatted:
 ```bash
-cargo run --bin merid -- fmt path/to/script.mr
-cargo run --bin merid -- lint path/to/script.mr
+cargo run --bin meridian -- fmt path/to/script.mer
+cargo run --bin meridian -- lint path/to/script.mer
 ```
 
 ---

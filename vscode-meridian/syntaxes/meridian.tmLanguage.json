@@ -6,18 +6,34 @@
       "include": "#comments"
     },
     {
+      "include": "#attributes"
+    },
+    {
       "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#functions"
     },
     {
       "include": "#strings"
     },
     {
       "include": "#numbers"
+    },
+    {
+      "include": "#operators"
     }
   ],
   "repository": {
     "comments": {
       "patterns": [
+        {
+          "name": "comment.line.documentation.meridian",
+          "match": "///.*$"
+        },
         {
           "name": "comment.line.double-slash.meridian",
           "match": "//.*$"
@@ -26,6 +42,14 @@
           "name": "comment.block.meridian",
           "begin": "/\\*",
           "end": "\\*/"
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.meridian",
+          "match": "#\\[[^\\]]*\\]"
         }
       ]
     },
@@ -44,8 +68,39 @@
           "match": "\\b(true|false)\\b"
         },
         {
+          "name": "variable.language.self.meridian",
+          "match": "\\b(self|Self)\\b"
+        },
+        {
           "name": "support.function.meridian",
-          "match": "\\b(print)\\b"
+          "match": "\\b(print|assert|read_file|file_write|file_append|file_delete|file_exists|hashmap_new|hashmap_insert|hashmap_get|hashset_new|hashset_insert|hashset_contains|vecdeque_new|vecdeque_push_back|vecdeque_pop_front|json_parse|json_stringify|tcp_bind|tcp_accept|tcp_read|tcp_write|process_output|string_split|string_contains|string_substring)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.meridian",
+          "match": "\\b(Int|Number|String|Bool|Unit|Option|Result|Future|HashMap|HashSet|VecDeque|TcpListener|TcpStream|Library|Function)\\b"
+        },
+        {
+          "name": "entity.name.type.meridian",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.meridian" },
+            "2": { "name": "entity.name.function.meridian" }
+          }
+        },
+        {
+          "name": "entity.name.function.call.meridian",
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()"
         }
       ]
     },
@@ -62,7 +117,15 @@
     },
     "numbers": {
       "name": "constant.numeric.meridian",
-      "match": "\\b\\d+(\\.\\d+)?\\b"
+      "match": "\\b(0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|\\d[\\d_]*(\\.[\\d_]+)?)\\b"
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.meridian",
+          "match": "(->|=>|::|\\.\\.=?|==|!=|<=|>=|[+\\-*/=<>!&?])"
+        }
+      ]
     }
   },
   "scopeName": "source.meridian"

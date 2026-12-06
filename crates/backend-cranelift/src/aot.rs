@@ -20,6 +20,7 @@ pub struct AOTCompiler {
     functions: HashMap<String, FuncId>,
     print_func_id: FuncId,
     print_i64_func_id: FuncId,
+    print_bool_func_id: FuncId,
     print_str_func_id: FuncId,
     malloc_func_id: FuncId,
     string_counter: usize,
@@ -35,7 +36,7 @@ impl AOTCompiler {
     pub fn new() -> Self {
         let mut flag_builder = settings::builder();
         flag_builder.set("is_pic", "true").unwrap();
-        flag_builder.set("opt_level", "speed_and_size").unwrap();
+        flag_builder.set("opt_level", "speed").unwrap();
         
         let isa_builder = cranelift_native::builder().unwrap();
         let isa = isa_builder.finish(settings::Flags::new(flag_builder)).unwrap();
@@ -64,11 +65,17 @@ impl AOTCompiler {
             .declare_function("print_i64", Linkage::Import, &print_i64_sig)
             .unwrap();
 
-                let mut malloc_sig = module.make_signature();
+        let mut print_bool_sig = module.make_signature();
+        print_bool_sig.params.push(AbiParam::new(types::I64));
+        let print_bool_func_id = module
+            .declare_function("print_bool", Linkage::Import, &print_bool_sig)
+            .unwrap();
+
+        let mut malloc_sig = module.make_signature();
         malloc_sig.params.push(AbiParam::new(types::I64));
         malloc_sig.returns.push(AbiParam::new(types::I64));
         let malloc_func_id = module
-            .declare_function("malloc", Linkage::Import, &malloc_sig)
+            .declare_function("meridian_alloc", Linkage::Import, &malloc_sig)
             .unwrap();
         let mut print_str_sig = module.make_signature();
         print_str_sig.params.push(AbiParam::new(types::I64)); // pointer to char
@@ -85,6 +92,7 @@ impl AOTCompiler {
             functions: HashMap::new(),
             print_func_id,
             print_i64_func_id,
+            print_bool_func_id,
             print_str_func_id,
             malloc_func_id,
             string_counter: 0,
@@ -111,6 +119,58 @@ impl AOTCompiler {
             sig.returns.push(AbiParam::new(types::I64));
             let func_id = self.module.declare_function(name, Linkage::Import, &sig).unwrap();
             self.functions.insert(name.clone(), func_id);
+        }
+
+        let runtime_builtins: [(&str, &str, usize); 21] = [
+            ("assert", "meridian_assert_i64", 1),
+            ("assert_eq", "meridian_assert_eq_i64", 2),
+            ("assert_eq_str", "meridian_assert_eq_str", 2),
+            ("array_len", "meridian_array_len", 1),
+            ("array_push", "meridian_array_push", 2),
+            ("array_pop", "meridian_array_pop", 1),
+            ("string_len", "meridian_string_len", 1),
+            ("string_trim", "meridian_string_trim", 1),
+            ("string_contains", "meridian_string_contains", 2),
+            ("string_concat", "meridian_string_concat", 2),
+            ("string_eq", "meridian_string_eq", 2),
+            ("string_ne", "meridian_string_ne", 2),
+            ("string_replace", "meridian_string_replace", 3),
+            ("time_now_ms", "meridian_time_now_ms", 0),
+            ("hashmap_new", "meridian_hashmap_new", 0),
+            ("hashmap_insert_str", "meridian_hashmap_insert_str", 3),
+            ("hashmap_insert_int", "meridian_hashmap_insert_int", 3),
+            ("hashmap_get", "meridian_hashmap_get", 2),
+            ("json_stringify", "meridian_json_stringify", 1),
+            ("vecdeque_new", "meridian_vecdeque_new", 0),
+            ("vecdeque_push_back", "meridian_vecdeque_push_back", 2),
+        ];
+        for (mer_name, c_name, argc) in runtime_builtins {
+            if !self.functions.contains_key(mer_name) {
+                let mut sig = self.module.make_signature();
+                for _ in 0..argc {
+                    sig.params.push(AbiParam::new(types::I64));
+                }
+                sig.returns.push(AbiParam::new(types::I64));
+                let func_id = self.module.declare_function(c_name, Linkage::Import, &sig).unwrap();
+                self.functions.insert(mer_name.to_string(), func_id);
+            }
+        }
+        let extra_ffi_builtins: [(&str, &str, usize); 4] = [
+            ("vecdeque_pop_front", "meridian_vecdeque_pop_front", 1),
+            ("dlopen", "meridian_dlopen", 1),
+            ("dlsym", "meridian_dlsym", 3),
+            ("dlcall", "meridian_dlcall", 2),
+        ];
+        for (mer_name, c_name, argc) in extra_ffi_builtins {
+            if !self.functions.contains_key(mer_name) {
+                let mut sig = self.module.make_signature();
+                for _ in 0..argc {
+                    sig.params.push(AbiParam::new(types::I64));
+                }
+                sig.returns.push(AbiParam::new(types::I64));
+                let func_id = self.module.declare_function(c_name, Linkage::Import, &sig).unwrap();
+                self.functions.insert(mer_name.to_string(), func_id);
+            }
         }
 
         for (name, (chunk, _is_async, arg_count)) in &program_ir.functions {
@@ -150,19 +210,31 @@ impl AOTCompiler {
         builder.switch_to_block(entry_block);
         builder.seal_block(entry_block);
 
-        let mut slots = Vec::new();
-        // Allocate 100 registers as StackSlots
-        for _ in 0..100 {
-            let slot = builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8));
-            slots.push(slot);
-            let zero = builder.ins().f64const(0.0);
-            let zero_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), zero);
-            builder.ins().stack_store(zero_i64, slot, 0);
+        let num_slots = max_register_in_chunk(chunk).max(arg_count).max(100);
+        let mut borrowed_regs = std::collections::HashSet::new();
+        for inst in &chunk.instructions {
+            if let Opcode::Borrow(_, src) = inst {
+                borrowed_regs.insert(*src);
+            }
+        }
+        let mut borrow_slots: HashMap<usize, cranelift_codegen::ir::StackSlot> = HashMap::new();
+        let zero = builder.ins().f64const(0.0);
+        let zero_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), zero);
+        for r in 0..num_slots {
+            if borrowed_regs.contains(&r) {
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8));
+                builder.ins().stack_store(zero_i64, slot, 0);
+                borrow_slots.insert(r, slot);
+            } else {
+                let var = Variable::new(r);
+                builder.declare_var(var, types::I64);
+                builder.def_var(var, zero_i64);
+            }
         }
 
         for i in 0..arg_count {
             let val = builder.block_params(entry_block)[i];
-            builder.ins().stack_store(val, slots[i], 0);
+            store_reg(&mut builder, &borrow_slots, i, val);
         }
 
         let mut blocks = vec![entry_block];
@@ -215,63 +287,121 @@ impl AOTCompiler {
                         }
                         _ => builder.ins().iconst(types::I64, 0),
                     };
-                    builder.ins().stack_store(val_i64, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, val_i64);
                 }
                 Opcode::Move(dest, src) => {
-                    let val_i64 = builder.ins().stack_load(types::I64, slots[*src], 0);
-                    builder.ins().stack_store(val_i64, slots[*dest], 0);
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
+                    store_reg(&mut builder, &borrow_slots, *dest, val_i64);
+                }
+                Opcode::MakeClosure(dest, fn_name, cap_start, cap_count) => {
+                    let local_malloc = self.module.declare_func_in_func(self.malloc_func_id, builder.func);
+                    let size_bytes = builder.ins().iconst(types::I64, ((1 + *cap_count) * 8) as i64);
+                    let call_inst = builder.ins().call(local_malloc, &[size_bytes]);
+                    let env_ptr = builder.inst_results(call_inst)[0];
+
+                    let func_id = *self.functions.get(fn_name).expect("Closure function not declared in AOT");
+                    let local_func = self.module.declare_func_in_func(func_id, builder.func);
+                    let fn_addr = builder.ins().func_addr(types::I64, local_func);
+                    builder.ins().store(MemFlags::new(), fn_addr, env_ptr, 0);
+
+                    for i in 0..*cap_count {
+                        let cap_val = load_reg(&mut builder, &borrow_slots, *cap_start + i);
+                        builder.ins().store(MemFlags::new(), cap_val, env_ptr, ((i + 1) * 8) as i32);
+                    }
+                    store_reg(&mut builder, &borrow_slots, *dest, env_ptr);
+                }
+                Opcode::LoadCapture(dest, env_reg, cap_idx) => {
+                    let env_ptr = load_reg(&mut builder, &borrow_slots, *env_reg);
+                    let val = builder.ins().load(types::I64, MemFlags::new(), env_ptr, ((*cap_idx + 1) * 8) as i32);
+                    store_reg(&mut builder, &borrow_slots, *dest, val);
+                }
+                Opcode::CallClosure(dest, closure_reg, arg_start, arg_count) => {
+                    let env_ptr = load_reg(&mut builder, &borrow_slots, *closure_reg);
+                    let fn_ptr = builder.ins().load(types::I64, MemFlags::new(), env_ptr, 0);
+
+                    let mut sig = self.module.make_signature();
+                    for _ in 0..(1 + *arg_count) {
+                        sig.params.push(AbiParam::new(types::I64));
+                    }
+                    sig.returns.push(AbiParam::new(types::I64));
+                    let sig_ref = builder.import_signature(sig);
+
+                    let mut call_args = Vec::with_capacity(1 + *arg_count);
+                    call_args.push(env_ptr);
+                    for i in 0..*arg_count {
+                        call_args.push(load_reg(&mut builder, &borrow_slots, *arg_start + i));
+                    }
+                    let call_inst = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+                    let ret_val = builder.inst_results(call_inst)[0];
+                    store_reg(&mut builder, &borrow_slots, *dest, ret_val);
                 }
                 Opcode::Neg(dest, src, is_float) => {
-                    let val_i64 = builder.ins().stack_load(types::I64, slots[*src], 0);
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
                     if *is_float {
                         let val = builder.ins().bitcast(types::F64, MemFlags::new(), val_i64);
                         let res = builder.ins().fneg(val);
                         let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let res_i64 = builder.ins().ineg(val_i64);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
+                Opcode::CastInt(dest, src, _from_float) => {
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
+                    let val_f64 = builder.ins().bitcast(types::F64, MemFlags::new(), val_i64);
+                    let res_i64 = builder.ins().fcvt_to_sint(types::I64, val_f64);
+                    store_reg(&mut builder, &borrow_slots, *dest, res_i64);
+                }
+                Opcode::CastNumber(dest, src) => {
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
+                    let val_f64 = builder.ins().fcvt_from_sint(types::F64, val_i64);
+                    let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), val_f64);
+                    store_reg(&mut builder, &borrow_slots, *dest, res_i64);
+                }
                 Opcode::Add(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let res = builder.ins().fadd(l, r);
                         let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let res_i64 = builder.ins().iadd(l_i64, r_i64);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::Sub(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let res = builder.ins().fsub(l, r);
                         let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let res_i64 = builder.ins().isub(l_i64, r_i64);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::Print(src, print_type) => {
-                    let val_i64 = builder.ins().stack_load(types::I64, slots[*src], 0);
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
                     match print_type {
                         PrintType::Float => {
                             let val = builder.ins().bitcast(types::F64, MemFlags::new(), val_i64);
                             let local_print = self.module.declare_func_in_func(self.print_func_id, builder.func);
                             builder.ins().call(local_print, &[val]);
                         }
-                        PrintType::Int | PrintType::Bool => {
+                        PrintType::Int => {
                             let local_print_i64 = self.module.declare_func_in_func(self.print_i64_func_id, builder.func);
                             builder.ins().call(local_print_i64, &[val_i64]);
+                        }
+                        PrintType::Bool => {
+                            let local_print_bool = self.module.declare_func_in_func(self.print_bool_func_id, builder.func);
+                            builder.ins().call(local_print_bool, &[val_i64]);
                         }
                         PrintType::String => {
                             let local_print_str = self.module.declare_func_in_func(self.print_str_func_id, builder.func);
@@ -280,7 +410,7 @@ impl AOTCompiler {
                     }
                 }
                 Opcode::JumpIfFalse(cond_reg, offset) => {
-                    let cond_i64 = builder.ins().stack_load(types::I64, slots[*cond_reg], 0);
+                    let cond_i64 = load_reg(&mut builder, &borrow_slots, *cond_reg);
                     let cond = builder.ins().bitcast(types::F64, MemFlags::new(), cond_i64);
                     let zero = builder.ins().f64const(0.0);
                     let cmp = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, cond, zero);
@@ -297,20 +427,20 @@ impl AOTCompiler {
                     if let Some(func_id) = self.functions.get(name) {
                         let mut call_args = Vec::new();
                         for a in 0..*arg_count {
-                            let arg_i64 = builder.ins().stack_load(types::I64, slots[*arg_start + a], 0);
+                            let arg_i64 = load_reg(&mut builder, &borrow_slots, *arg_start + a);
                             call_args.push(arg_i64);
                         }
                         let local_func = self.module.declare_func_in_func(*func_id, builder.func);
                         let call = builder.ins().call(local_func, &call_args);
                         let res = builder.inst_results(call)[0];
-                        builder.ins().stack_store(res, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res);
                     } else {
                         panic!("Function not found in AOT: {}", name);
                     }
                 }
                 Opcode::Return(reg) => {
                     if has_return {
-                        let val_i64 = builder.ins().stack_load(types::I64, slots[*reg], 0);
+                        let val_i64 = load_reg(&mut builder, &borrow_slots, *reg);
                         builder.ins().return_(&[val_i64]);
                     } else {
                         let zero = builder.ins().iconst(types::I32, 0);
@@ -319,17 +449,17 @@ impl AOTCompiler {
                     block_terminated = true;
                 }
                 Opcode::Borrow(dest, src) => {
-                    let ptr = builder.ins().stack_addr(types::I64, slots[*src], 0);
-                    builder.ins().stack_store(ptr, slots[*dest], 0);
+                    let ptr = builder.ins().stack_addr(types::I64, borrow_slots[src], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, ptr);
                 }
                 Opcode::Dereference(dest, src) => {
-                    let ptr = builder.ins().stack_load(types::I64, slots[*src], 0);
+                    let ptr = load_reg(&mut builder, &borrow_slots, *src);
                     let val_i64 = builder.ins().load(types::I64, MemFlags::new(), ptr, 0);
-                    builder.ins().stack_store(val_i64, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, val_i64);
                 }
                 Opcode::Eq(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     let bool_val = if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
@@ -341,11 +471,11 @@ impl AOTCompiler {
                     };
                     let val_f64 = builder.ins().fcvt_from_uint(types::F64, bool_val);
                     let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), val_f64);
-                    builder.ins().stack_store(res_i64, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                 }
                 Opcode::Lt(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     let bool_val = if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
@@ -357,7 +487,7 @@ impl AOTCompiler {
                     };
                     let val_f64 = builder.ins().fcvt_from_uint(types::F64, bool_val);
                     let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), val_f64);
-                    builder.ins().stack_store(res_i64, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                 }
                 Opcode::MakeStruct(dest, field_count, first_field_reg) => {
                     let local_malloc = self.module.declare_func_in_func(self.malloc_func_id, builder.func);
@@ -366,107 +496,107 @@ impl AOTCompiler {
                     let ptr = builder.inst_results(call)[0];
                     
                     for i in 0..*field_count {
-                        let val_i64 = builder.ins().stack_load(types::I64, slots[*first_field_reg + i], 0);
+                        let val_i64 = load_reg(&mut builder, &borrow_slots, *first_field_reg + i);
                         builder.ins().store(MemFlags::new(), val_i64, ptr, (i * 8) as i32);
                     }
-                    builder.ins().stack_store(ptr, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, ptr);
                 }
                 Opcode::FieldAccess(dest, obj_reg, field_idx) => {
-                    let ptr = builder.ins().stack_load(types::I64, slots[*obj_reg], 0);
+                    let ptr = load_reg(&mut builder, &borrow_slots, *obj_reg);
                     let val_i64 = builder.ins().load(types::I64, MemFlags::new(), ptr, (*field_idx * 8) as i32);
-                    builder.ins().stack_store(val_i64, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, val_i64);
                 }
                 Opcode::FieldAssign(obj_reg, field_idx, val_reg) => {
-                    let ptr = builder.ins().stack_load(types::I64, slots[*obj_reg], 0);
-                    let val_i64 = builder.ins().stack_load(types::I64, slots[*val_reg], 0);
+                    let ptr = load_reg(&mut builder, &borrow_slots, *obj_reg);
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *val_reg);
                     builder.ins().store(MemFlags::new(), val_i64, ptr, (*field_idx * 8) as i32);
                 }
                 Opcode::Mul(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let res = builder.ins().fmul(l, r);
                         let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let res_i64 = builder.ins().imul(l_i64, r_i64);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::Div(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let res = builder.ins().fdiv(l, r);
                         let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let res_i64 = builder.ins().sdiv(l_i64, r_i64);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::Ne(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let cmp = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, l, r);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let cmp = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::NotEqual, l_i64, r_i64);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::Le(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let cmp = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::LessThanOrEqual, l, r);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let cmp = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::SignedLessThanOrEqual, l_i64, r_i64);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::Gt(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let cmp = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::GreaterThan, l, r);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let cmp = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThan, l_i64, r_i64);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::Ge(dest, left, right, is_float) => {
-                    let l_i64 = builder.ins().stack_load(types::I64, slots[*left], 0);
-                    let r_i64 = builder.ins().stack_load(types::I64, slots[*right], 0);
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
                     if *is_float {
                         let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
                         let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
                         let cmp = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::GreaterThanOrEqual, l, r);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
                         let cmp = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThanOrEqual, l_i64, r_i64);
                         let res_i64 = builder.ins().uextend(types::I64, cmp);
-                        builder.ins().stack_store(res_i64, slots[*dest], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
                 Opcode::MakeEnum(dest, variant_idx, start_reg, count) => {
@@ -479,24 +609,24 @@ impl AOTCompiler {
                     builder.ins().store(MemFlags::new(), tag, ptr, 0);
                     
                     for i in 0..*count {
-                        let val_i64 = builder.ins().stack_load(types::I64, slots[*start_reg + i], 0);
+                        let val_i64 = load_reg(&mut builder, &borrow_slots, *start_reg + i);
                         builder.ins().store(MemFlags::new(), val_i64, ptr, ((i + 1) * 8) as i32);
                     }
-                    builder.ins().stack_store(ptr, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, ptr);
                 }
                 Opcode::CheckEnum(dest, obj_reg, expected_variant) => {
-                    let ptr = builder.ins().stack_load(types::I64, slots[*obj_reg], 0);
+                    let ptr = load_reg(&mut builder, &borrow_slots, *obj_reg);
                     let actual_variant = builder.ins().load(types::I64, MemFlags::new(), ptr, 0);
                     let expected_val = builder.ins().iconst(types::I64, *expected_variant as i64);
                     let cmp = builder.ins().icmp(IntCC::Equal, actual_variant, expected_val);
                     let cmp_i64 = builder.ins().uextend(types::I64, cmp);
-                    builder.ins().stack_store(cmp_i64, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, cmp_i64);
                 }
                 Opcode::ExtractEnum(dest_start, obj_reg, count) => {
-                    let ptr = builder.ins().stack_load(types::I64, slots[*obj_reg], 0);
+                    let ptr = load_reg(&mut builder, &borrow_slots, *obj_reg);
                     for i in 0..*count {
                         let val = builder.ins().load(types::I64, MemFlags::new(), ptr, ((i + 1) * 8) as i32);
-                        builder.ins().stack_store(val, slots[*dest_start + i], 0);
+                        store_reg(&mut builder, &borrow_slots, *dest_start + i, val);
                     }
                 }
                 Opcode::MakeArray(dest, first_elem_reg, count) => {
@@ -507,7 +637,7 @@ impl AOTCompiler {
                     let data_ptr = builder.inst_results(data_call)[0];
                     
                     for i in 0..*count {
-                        let val = builder.ins().stack_load(types::I64, slots[*first_elem_reg + i], 0);
+                        let val = load_reg(&mut builder, &borrow_slots, *first_elem_reg + i);
                         builder.ins().store(MemFlags::new(), val, data_ptr, (i * 8) as i32);
                     }
                     
@@ -520,27 +650,27 @@ impl AOTCompiler {
                     builder.ins().store(MemFlags::new(), len_val, struct_ptr, 8);
                     builder.ins().store(MemFlags::new(), len_val, struct_ptr, 16);
                     
-                    builder.ins().stack_store(struct_ptr, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, struct_ptr);
                 }
                 Opcode::ArrayIndex(dest, array_reg, index_reg) => {
-                    let struct_ptr = builder.ins().stack_load(types::I64, slots[*array_reg], 0);
+                    let struct_ptr = load_reg(&mut builder, &borrow_slots, *array_reg);
                     let data_ptr = builder.ins().load(types::I64, MemFlags::new(), struct_ptr, 0);
-                    let index_i64 = builder.ins().stack_load(types::I64, slots[*index_reg], 0);
+                    let index_i64 = load_reg(&mut builder, &borrow_slots, *index_reg);
                     
                     let eight = builder.ins().iconst(types::I64, 8);
                     let offset = builder.ins().imul(index_i64, eight);
                     let elem_addr = builder.ins().iadd(data_ptr, offset);
                     
                     let val = builder.ins().load(types::I64, MemFlags::new(), elem_addr, 0);
-                    builder.ins().stack_store(val, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, val);
                 }
                 Opcode::ArrayAssign(array_reg, index_reg, value_reg) => {
-                    let struct_ptr = builder.ins().stack_load(types::I64, slots[*array_reg], 0);
+                    let struct_ptr = load_reg(&mut builder, &borrow_slots, *array_reg);
                     let data_ptr = builder.ins().load(types::I64, MemFlags::new(), struct_ptr, 0);
                     
-                    let index_i64 = builder.ins().stack_load(types::I64, slots[*index_reg], 0);
+                    let index_i64 = load_reg(&mut builder, &borrow_slots, *index_reg);
                     
-                    let val = builder.ins().stack_load(types::I64, slots[*value_reg], 0);
+                    let val = load_reg(&mut builder, &borrow_slots, *value_reg);
                     
                     let eight = builder.ins().iconst(types::I64, 8);
                     let offset = builder.ins().imul(index_i64, eight);
@@ -549,7 +679,7 @@ impl AOTCompiler {
                     builder.ins().store(MemFlags::new(), val, elem_addr, 0);
                 }
                 Opcode::TryUnwrap(dest, src) => {
-                    let ptr = builder.ins().stack_load(types::I64, slots[*src], 0);
+                    let ptr = load_reg(&mut builder, &borrow_slots, *src);
                     let tag = builder.ins().load(types::I64, MemFlags::new(), ptr, 0);
                     let expected_ok = builder.ins().iconst(types::I64, 0);
                     let is_err = builder.ins().icmp(IntCC::NotEqual, tag, expected_ok);
@@ -565,7 +695,7 @@ impl AOTCompiler {
                     
                     builder.switch_to_block(ok_block);
                     let val = builder.ins().load(types::I64, MemFlags::new(), ptr, 8);
-                    builder.ins().stack_store(val, slots[*dest], 0);
+                    store_reg(&mut builder, &borrow_slots, *dest, val);
                     builder.ins().jump(next_block, &[]);
                     
                     block_terminated = true;
@@ -601,5 +731,118 @@ impl AOTCompiler {
         builder.seal_all_blocks();
         builder.finalize();
         Ok(())
+    }
+}
+
+fn load_reg(
+    builder: &mut FunctionBuilder,
+    borrow_slots: &HashMap<usize, cranelift_codegen::ir::StackSlot>,
+    reg: usize,
+) -> cranelift_codegen::ir::Value {
+    if let Some(&slot) = borrow_slots.get(&reg) {
+        builder.ins().stack_load(types::I64, slot, 0)
+    } else {
+        builder.use_var(Variable::new(reg))
+    }
+}
+
+fn store_reg(
+    builder: &mut FunctionBuilder,
+    borrow_slots: &HashMap<usize, cranelift_codegen::ir::StackSlot>,
+    reg: usize,
+    val: cranelift_codegen::ir::Value,
+) {
+    if let Some(&slot) = borrow_slots.get(&reg) {
+        builder.ins().stack_store(val, slot, 0);
+    } else {
+        builder.def_var(Variable::new(reg), val);
+    }
+}
+
+fn max_register_in_chunk(chunk: &Chunk) -> usize {
+    let mut max_reg = 0usize;
+    for op in &chunk.instructions {
+        let candidate = match op {
+            Opcode::LoadConst(d, _) | Opcode::Return(d) | Opcode::Print(d, _) => *d,
+            Opcode::Move(d, s)
+            | Opcode::Neg(d, s, _)
+            | Opcode::CastInt(d, s, _)
+            | Opcode::CastNumber(d, s)
+            | Opcode::Borrow(d, s)
+            | Opcode::Dereference(d, s)
+            | Opcode::Await(d, s)
+            | Opcode::Spawn(d, s)
+            | Opcode::CheckEnum(d, s, _)
+            | Opcode::TryUnwrap(d, s)
+            | Opcode::FieldAccess(d, s, _)
+            | Opcode::FieldAssign(d, _, s)
+            | Opcode::LoadCapture(d, s, _) => (*d).max(*s),
+            Opcode::MakeClosure(d, _, start, count) => (*d).max(start + count),
+            Opcode::CallClosure(d, c, start, count) => (*d).max(*c).max(start + count),
+            Opcode::Add(d, l, r, _)
+            | Opcode::Sub(d, l, r, _)
+            | Opcode::Mul(d, l, r, _)
+            | Opcode::Div(d, l, r, _)
+            | Opcode::Eq(d, l, r, _)
+            | Opcode::Ne(d, l, r, _)
+            | Opcode::Lt(d, l, r, _)
+            | Opcode::Le(d, l, r, _)
+            | Opcode::Gt(d, l, r, _)
+            | Opcode::Ge(d, l, r, _)
+            | Opcode::ArrayIndex(d, l, r)
+            | Opcode::ArrayAssign(d, l, r) => (*d).max(*l).max(*r),
+            Opcode::JumpIfFalse(c, _) => *c,
+            Opcode::Jump(_) => 0,
+            Opcode::Call(d, _, s, c) | Opcode::AsyncCall(d, _, s, c) => (*d).max(s + c),
+            Opcode::MakeStruct(d, c, s) | Opcode::MakeArray(d, s, c) | Opcode::MakeEnum(d, _, s, c) => {
+                (*d).max(s + c)
+            }
+            Opcode::ExtractEnum(ds, o, c) => (ds + c).max(*o),
+        };
+        max_reg = max_reg.max(candidate);
+    }
+    max_reg + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aot_compiles_arithmetic_and_over_100_registers() {
+        let ir = ProgramIR {
+            main_chunk: Chunk {
+                constants: vec![ConstValue::Int(21), ConstValue::Int(2)],
+                instructions: vec![
+                    Opcode::LoadConst(120, 0),
+                    Opcode::LoadConst(121, 1),
+                    Opcode::Mul(122, 120, 121, false),
+                    Opcode::Print(122, PrintType::Int),
+                ],
+            },
+            ..Default::default()
+        };
+        let aot = AOTCompiler::new();
+        let bytes = aot.compile_to_object(&ir).expect("AOT should compile >100 regs");
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn test_aot_compiles_struct_array_and_enum() {
+        let ir = ProgramIR {
+            main_chunk: Chunk {
+                constants: vec![ConstValue::Int(7)],
+                instructions: vec![
+                    Opcode::LoadConst(0, 0),
+                    Opcode::MakeStruct(1, 1, 0),
+                    Opcode::MakeArray(2, 0, 1),
+                    Opcode::MakeEnum(3, 0, 0, 1),
+                ],
+            },
+            ..Default::default()
+        };
+        let aot = AOTCompiler::new();
+        let bytes = aot.compile_to_object(&ir).expect("AOT should compile composites");
+        assert!(!bytes.is_empty());
     }
 }

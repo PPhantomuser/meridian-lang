@@ -1,0 +1,52 @@
+// End-to-end Sandboxed MCP JSON-RPC 2.0 Tool Dispatcher (VM & Cranelift AOT)
+
+struct ToolSpec {
+    name: String,
+    capability: String,
+}
+
+impl ToolSpec {
+    fn to_json(self) -> String {
+        let obj: HashMap = hashmap_new();
+        hashmap_insert(obj, "name", self.name);
+        hashmap_insert(obj, "capability", self.capability);
+        json_stringify(obj)
+    }
+}
+
+fn mcp_response(id: Int, result: String) -> String {
+    let rpc: HashMap = hashmap_new();
+    hashmap_insert(rpc, "jsonrpc", "2.0");
+    hashmap_insert(rpc, "id", id);
+    hashmap_insert(rpc, "result", result);
+    json_stringify(rpc)
+}
+
+fn dispatch_tool(name: String, arg: String, handler: fn(String) -> String) -> String {
+    let clean = arg.trim();
+    if name == "normalize_text" {
+        handler(clean)
+    } else {
+        "unknown-tool"
+    }
+}
+
+fn main() {
+    let spec = ToolSpec {
+        name: "normalize_text",
+        capability: "sandbox-safe",
+    };
+    let spec_json = spec.to_json();
+    assert(spec_json.contains("normalize_text"));
+
+    let prefix = "meridian:";
+    let out = dispatch_tool("normalize_text", "  hello-mcp  ", |s: String| -> String {
+        prefix + string_replace(s, "-", "_")
+    });
+    let rpc = mcp_response(1, out);
+    assert(rpc.contains("2.0"));
+    assert(rpc.contains("meridian:hello_mcp"));
+    print(rpc);
+}
+
+main();

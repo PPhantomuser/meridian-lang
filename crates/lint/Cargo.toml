@@ -7,3 +7,7 @@ edition = "2021"
 meridian_ast = { path = "../ast" }
 meridian_diagnostics = { path = "../diagnostics" }
 meridian_semantic = { path = "../semantic" }
+
+[dev-dependencies]
+meridian_lexer = { path = "../lexer" }
+meridian_parser = { path = "../parser" }

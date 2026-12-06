@@ -1,0 +1,41 @@
+// meridian-std: Ergonomic collections, text, and time utilities.
+
+struct Stack {
+    items: [Int],
+}
+
+impl Stack {
+    fn push(self, val: Int) -> Unit {
+        array_push(self.items, val);
+    }
+
+    fn size(self) -> Int {
+        len(self.items)
+    }
+
+    fn pop(self) -> Option<Int> {
+        array_pop(self.items)
+    }
+}
+
+fn text_clean(s: String) -> String {
+    string_trim(s)
+}
+
+fn text_swap(s: String, from: String, to: String) -> String {
+    string_replace(s, from, to)
+}
+
+fn now_ms() -> Int {
+    time_now_ms()
+}
+
+#[test]
+fn test_meridian_std_stack_and_text() {
+    let s = Stack { items: [1, 2] };
+    s.push(3);
+    assert_eq(s.size(), 3);
+    assert_eq(text_clean("  meridian  "), "meridian");
+    assert_eq(text_swap("hello world", "world", "meridian"), "hello meridian");
+    assert(now_ms() > 0);
+}

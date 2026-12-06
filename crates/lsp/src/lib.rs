@@ -45,6 +45,59 @@ impl Workspace {
         
         publish_diagnostics(&uri, &content, diagnostics);
     }
+
+    pub fn hover_at(&self, uri: &str, line: u32, character: u32) -> Option<String> {
+        let text = self.documents.get(uri)?;
+        let semantic = self.semantics.get(uri)?;
+        let offset = line_col_to_byte_offset(text, line, character);
+
+        // Pick the tightest span covering `offset`.
+        let best = semantic
+            .type_map
+            .iter()
+            .filter(|(span, _)| offset >= span.start && offset <= span.end)
+            .min_by_key(|(span, _)| span.end.saturating_sub(span.start));
+
+        best.map(|(_, ty)| format!("```meridian\n{:?}\n```", ty))
+    }
+
+    pub fn completions(&self, uri: Option<&str>) -> Vec<Value> {
+        let mut items = Vec::new();
+        let keywords = [
+            "fn", "let", "mut", "struct", "enum", "impl", "trait", "match", "if", "else",
+            "for", "in", "while", "break", "continue", "return", "async", "await", "spawn",
+            "unsafe", "extern", "macro", "import", "print", "true", "false",
+        ];
+        for kw in keywords {
+            items.push(json!({ "label": kw, "kind": 14 })); // Keyword
+        }
+        let types = [
+            "Int", "Number", "String", "Bool", "Unit", "Option", "Result", "Future",
+            "HashMap", "HashSet", "VecDeque", "TcpListener", "TcpStream",
+        ];
+        for ty in types {
+            items.push(json!({ "label": ty, "kind": 7 })); // Class/Type
+        }
+        let builtins = [
+            "assert", "read_file", "file_write", "file_append", "file_delete", "file_exists",
+            "hashmap_new", "hashmap_insert", "hashmap_get", "hashset_new", "hashset_insert",
+            "hashset_contains", "vecdeque_new", "vecdeque_push_back", "vecdeque_pop_front",
+            "json_parse", "json_stringify", "string_split", "string_contains", "string_substring",
+        ];
+        for b in builtins {
+            items.push(json!({ "label": b, "kind": 3 })); // Function
+        }
+        if let Some(u) = uri {
+            if let Some(semantic) = self.semantics.get(u) {
+                for name in semantic.index.definitions.keys() {
+                    if !keywords.contains(&name.as_str()) {
+                        items.push(json!({ "label": name, "kind": 6 })); // Variable/Symbol
+                    }
+                }
+            }
+        }
+        items
+    }
 }
 
 fn publish_diagnostics(uri: &str, content: &str, diags: Vec<meridian_diagnostics::Diagnostic>) {
@@ -173,12 +226,16 @@ fn handle_message(msg: Value, workspace: &mut Workspace) {
                     "result": {
                         "capabilities": {
                             "textDocumentSync": 1, // Full sync
+                            "hoverProvider": true,
+                            "completionProvider": {
+                                "triggerCharacters": [".", ":"]
+                            },
                             "definitionProvider": true,
                             "referencesProvider": true,
                             "renameProvider": true,
                         },
                         "serverInfo": {
-                            "name": "merid-lsp",
+                            "name": "meridian-lsp",
                             "version": "0.1.0"
                         }
                     }
@@ -209,6 +266,48 @@ fn handle_message(msg: Value, workspace: &mut Workspace) {
                         }
                     }
                 }
+            }
+        }
+        "textDocument/hover" => {
+            if let Some(req_id) = id {
+                let mut result = serde_json::Value::Null;
+                if let Some(params) = msg.get("params") {
+                    if let (Some(uri), Some(pos)) = (
+                        params.get("textDocument").and_then(|td| td.get("uri")).and_then(|u| u.as_str()),
+                        params.get("position"),
+                    ) {
+                        let line = pos.get("line").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+                        let character = pos.get("character").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
+                        if let Some(contents) = workspace.hover_at(uri, line, character) {
+                            result = json!({
+                                "contents": {
+                                    "kind": "markdown",
+                                    "value": contents
+                                }
+                            });
+                        }
+                    }
+                }
+                send_response(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result
+                }));
+            }
+        }
+        "textDocument/completion" => {
+            if let Some(req_id) = id {
+                let uri = msg
+                    .get("params")
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(|u| u.as_str());
+                let items = workspace.completions(uri);
+                send_response(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": items
+                }));
             }
         }
         "textDocument/definition" => {
@@ -414,4 +513,32 @@ fn send_response(response: Value) {
     let mut stdout = io::stdout();
     stdout.write_all(message.as_bytes()).unwrap();
     stdout.flush().unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lsp_hover_and_completion() {
+        let mut ws = Workspace::new();
+        let src = "let my_count: Int = 42;\nprint my_count;\n";
+        let uri = "file:///test.mer".to_string();
+
+        // Analyze without writing to stdout by calling components directly
+        let mut parser = Parser::new(Lexer::new(src));
+        let ast = parser.parse_program();
+        let mut semantic = SemanticAnalyzer::new();
+        semantic.analyze_program(&ast);
+        ws.documents.insert(uri.clone(), src.to_string());
+        ws.semantics.insert(uri.clone(), semantic);
+
+        // Hover over `my_count` on line 1 (`print my_count;`)
+        let hover = ws.hover_at(&uri, 1, 8).expect("Expected hover type");
+        assert!(hover.contains("Int"), "Hover was: {}", hover);
+
+        let completions = ws.completions(Some(&uri));
+        assert!(completions.iter().any(|item| item["label"] == "my_count"));
+        assert!(completions.iter().any(|item| item["label"] == "HashMap"));
+    }
 }

@@ -69,16 +69,38 @@ impl Formatter {
                 self.format_expr(expr);
                 self.output.push(';');
             }
-            Stmt::Function { name, parameters, return_type, is_async, body, .. } => {
+            Stmt::Function { name, type_params, parameters, return_type, is_async, body, doc_comment, attributes, .. } => {
+                if let Some(doc) = doc_comment {
+                    for line in doc.lines() {
+                        self.push_indent();
+                        self.output.push_str("/// ");
+                        self.output.push_str(line);
+                        self.output.push('\n');
+                    }
+                }
+                for attr in attributes {
+                    self.push_indent();
+                    self.output.push_str(&format!("#[{}]\n", attr));
+                }
                 self.push_indent();
                 if *is_async {
                     self.output.push_str("async ");
                 }
-                self.output.push_str(&format!("fn {}(", name));
+                self.output.push_str(&format!("fn {}", name));
+                self.format_type_params(type_params);
+                self.output.push('(');
                 for (i, param) in parameters.iter().enumerate() {
-                    self.output.push_str(&param.name);
-                    self.output.push_str(": ");
-                    self.format_type(&param.ty);
+                    if param.name == "self" {
+                        match &param.ty {
+                            Type::Reference(_, true) => self.output.push_str("&mut self"),
+                            Type::Reference(_, false) => self.output.push_str("&self"),
+                            _ => self.output.push_str("self"),
+                        }
+                    } else {
+                        self.output.push_str(&param.name);
+                        self.output.push_str(": ");
+                        self.format_type(&param.ty);
+                    }
                     if i < parameters.len() - 1 {
                         self.output.push_str(", ");
                     }
@@ -145,9 +167,11 @@ impl Formatter {
                 self.push_indent();
                 self.output.push('}');
             }
-            Stmt::StructDef { name, fields, .. } => {
+            Stmt::StructDef { name, type_params, fields, .. } => {
                 self.push_indent();
-                self.output.push_str(&format!("struct {} {{\n", name));
+                self.output.push_str(&format!("struct {}", name));
+                self.format_type_params(type_params);
+                self.output.push_str(" {\n");
                 self.indent_level += 1;
                 for field in fields {
                     self.push_indent();
@@ -160,9 +184,11 @@ impl Formatter {
                 self.push_indent();
                 self.output.push('}');
             }
-            Stmt::EnumDef { name, variants, .. } => {
+            Stmt::EnumDef { name, type_params, variants, .. } => {
                 self.push_indent();
-                self.output.push_str(&format!("enum {} {{\n", name));
+                self.output.push_str(&format!("enum {}", name));
+                self.format_type_params(type_params);
+                self.output.push_str(" {\n");
                 self.indent_level += 1;
                 for (variant_name, variant_types) in variants {
                     self.push_indent();
@@ -257,6 +283,17 @@ impl Formatter {
                 self.format_type(inner);
                 self.output.push('>');
             }
+            Type::Function(params, ret) => {
+                self.output.push_str("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.output.push_str(", ");
+                    }
+                    self.format_type(p);
+                }
+                self.output.push_str(") -> ");
+                self.format_type(ret);
+            }
             Type::Generic(name, args) => {
                 self.output.push_str(name);
                 if !args.is_empty() {
@@ -313,9 +350,9 @@ impl Formatter {
 
     fn format_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Number(n, _) => self.output.push_str(&n.to_string()),
+            Expr::Number(n, _) => self.output.push_str(&format_float_literal(*n)),
             Expr::Int(n, _) => self.output.push_str(&n.to_string()),
-            Expr::String(s, _) => self.output.push_str(&format!("\"{}\"", s)),
+            Expr::String(s, _) => self.output.push_str(&format!("\"{}\"", escape_string(s))),
             Expr::Bool(b, _) => self.output.push_str(if *b { "true" } else { "false" }),
             Expr::Identifier(name, _) => self.output.push_str(name),
             Expr::Unary { operator, operand, .. } => {
@@ -536,6 +573,31 @@ impl Formatter {
                 self.format_expr(expr);
                 self.output.push('?');
             }
+            Expr::Cast { expr, target_type, .. } => {
+                self.format_expr(expr);
+                self.output.push_str(" as ");
+                self.format_type(target_type);
+            }
+            Expr::Closure { params, return_type, body, .. } => {
+                self.output.push('|');
+                for (i, (name, ty)) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.output.push_str(", ");
+                    }
+                    self.output.push_str(name);
+                    if let Some(t) = ty {
+                        self.output.push_str(": ");
+                        self.format_type(t);
+                    }
+                }
+                self.output.push('|');
+                if let Some(ret) = return_type {
+                    self.output.push_str(" -> ");
+                    self.format_type(ret);
+                }
+                self.output.push(' ');
+                self.format_expr(body);
+            }
         }
     }
 
@@ -556,10 +618,102 @@ impl Formatter {
                     self.output.push(')');
                 }
             }
-            meridian_ast::Pattern::Number(n, _) => self.output.push_str(&n.to_string()),
+            meridian_ast::Pattern::Number(n, _) => self.output.push_str(&format_float_literal(*n)),
             meridian_ast::Pattern::Int(n, _) => self.output.push_str(&n.to_string()),
-            meridian_ast::Pattern::String(s, _) => self.output.push_str(&format!("\"{}\"", s)),
+            meridian_ast::Pattern::String(s, _) => self.output.push_str(&format!("\"{}\"", escape_string(s))),
             meridian_ast::Pattern::Bool(b, _) => self.output.push_str(if *b { "true" } else { "false" }),
         }
+    }
+
+    fn format_type_params(&mut self, type_params: &[meridian_ast::TypeParam]) {
+        if type_params.is_empty() {
+            return;
+        }
+        self.output.push('<');
+        for (i, tp) in type_params.iter().enumerate() {
+            if i > 0 {
+                self.output.push_str(", ");
+            }
+            self.output.push_str(&tp.name);
+            if !tp.bounds.is_empty() {
+                self.output.push_str(": ");
+                self.output.push_str(&tp.bounds.join(" + "));
+            }
+        }
+        self.output.push('>');
+    }
+}
+
+fn format_float_literal(n: f64) -> String {
+    let s = n.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{}.0", s)
+    }
+}
+
+fn escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' => out.push_str("\\0"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_lexer::Lexer;
+    use meridian_parser::Parser;
+
+    #[test]
+    fn test_fmt_preserves_generics_attrs_docs_self_and_floats() {
+        let src = r#"
+/// Doc line 1
+/// Doc line 2
+#[test]
+fn id<T>(x: T) -> T {
+    x
+}
+
+struct Box<T> {
+    val: T,
+}
+
+impl Box {
+    fn get(&self) -> Int {
+        1
+    }
+}
+
+let f: Number = 1.0;
+let s: String = "a\nb";
+"#;
+        let mut parser = Parser::new(Lexer::new(src));
+        let prog = parser.parse_program();
+        assert!(parser.diagnostics.is_empty(), "Parse errors: {:?}", parser.diagnostics);
+
+        let formatted = Formatter::new().format_program(&prog);
+        assert!(formatted.contains("/// Doc line 1"));
+        assert!(formatted.contains("#[test]"));
+        assert!(formatted.contains("fn id<T>"));
+        assert!(formatted.contains("struct Box<T>"));
+        assert!(formatted.contains("fn get(&self)"));
+        assert!(formatted.contains("1.0"));
+        assert!(formatted.contains(r#""a\nb""#));
+
+        // Round-trip: formatted code must re-parse cleanly!
+        let mut reparser = Parser::new(Lexer::new(&formatted));
+        let _re_prog = reparser.parse_program();
+        assert!(reparser.diagnostics.is_empty(), "Re-parse errors: {:?}", reparser.diagnostics);
     }
 }

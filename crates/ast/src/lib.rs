@@ -19,6 +19,7 @@ pub enum Type {
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
     Array(Box<Type>),
+    Function(Vec<Type>, Box<Type>),
     Unknown,
     Error,
 }
@@ -36,14 +37,37 @@ pub fn type_to_string(ty: &Type) -> String {
         Type::Result(ok, err) => format!("Result_{}_{}", type_to_string(ok), type_to_string(err)),
         Type::Array(inner) => format!("Array_{}", type_to_string(inner)),
         Type::Generic(name, args) => format!("{}_{}", name, args.iter().map(type_to_string).collect::<Vec<_>>().join("_")),
-        _ => "Unknown".to_string(),
+        Type::Reference(inner, is_mut) => {
+            if *is_mut {
+                format!("MutRef_{}", type_to_string(inner))
+            } else {
+                format!("Ref_{}", type_to_string(inner))
+            }
+        }
+        Type::Future(inner) => format!("Future_{}", type_to_string(inner)),
+        Type::Meta(inner) => format!("Meta_{}", inner),
+        Type::RawPointer(inner, is_mut) => {
+            if *is_mut {
+                format!("MutPtr_{}", type_to_string(inner))
+            } else {
+                format!("ConstPtr_{}", type_to_string(inner))
+            }
+        }
+        Type::Native(name) => format!("Native_{}", name),
+        Type::Function(params, ret) => format!(
+            "Fn_{}_{}",
+            params.iter().map(type_to_string).collect::<Vec<_>>().join("_"),
+            type_to_string(ret)
+        ),
+        Type::Error => "Error".to_string(),
+        Type::Unknown => "Unknown".to_string(),
     }
 }
 
 impl Type {
     pub fn substitute_types(&self, args: &std::collections::HashMap<String, Type>) -> Type {
         match self {
-            Type::Struct(name) => {
+            Type::Struct(name) | Type::Enum(name) => {
                 if let Some(t) = args.get(name) {
                     t.clone()
                 } else {
@@ -60,6 +84,10 @@ impl Type {
                 Type::Generic(name.clone(), new_args)
             }
             Type::RawPointer(inner, is_mut) => Type::RawPointer(Box::new(inner.substitute_types(args)), *is_mut),
+            Type::Function(params, ret) => Type::Function(
+                params.iter().map(|p| p.substitute_types(args)).collect(),
+                Box::new(ret.substitute_types(args)),
+            ),
             _ => self.clone(),
         }
     }
@@ -304,6 +332,17 @@ pub enum Expr {
         statements: Vec<Stmt>,
         span: Span,
     },
+    Cast {
+        expr: Box<Expr>,
+        target_type: Type,
+        span: Span,
+    },
+    Closure {
+        params: Vec<(String, Option<Type>)>,
+        return_type: Option<Type>,
+        body: Box<Expr>,
+        span: Span,
+    },
     Error(Span),
 }
 
@@ -322,6 +361,8 @@ impl Expr {
             Expr::Call { span, .. } => *span,
             Expr::MethodCall { span, .. } => *span,
             Expr::Try(_, span) => *span,
+            Expr::Cast { span, .. } => *span,
+            Expr::Closure { span, .. } => *span,
             Expr::Index { span, .. } => *span,
             Expr::FieldAccess { span, .. } => *span,
             Expr::FieldAssign { span, .. } => *span,
@@ -450,6 +491,23 @@ impl Expr {
             },
             Expr::Spawn { expr, span } => Expr::Spawn {
                 expr: Box::new(expr.substitute(args)),
+                span: *span,
+            },
+            Expr::Unary { operator, operand, span } => Expr::Unary {
+                operator: *operator,
+                operand: Box::new(operand.substitute(args)),
+                span: *span,
+            },
+            Expr::Try(expr, span) => Expr::Try(Box::new(expr.substitute(args)), *span),
+            Expr::Cast { expr, target_type, span } => Expr::Cast {
+                expr: Box::new(expr.substitute(args)),
+                target_type: target_type.clone(),
+                span: *span,
+            },
+            Expr::Closure { params, return_type, body, span } => Expr::Closure {
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: Box::new(body.substitute(args)),
                 span: *span,
             },
             Expr::UnsafeBlock { statements, span } => Expr::UnsafeBlock {
@@ -596,7 +654,51 @@ impl Expr {
             },
             Expr::Match { value, arms, span } => Expr::Match {
                 value: Box::new(value.monomorphize(type_bindings, id)),
-                arms: arms.iter().map(|(p, e)| (p.clone(), e.monomorphize(type_bindings, id))).collect(),
+                arms: arms
+                    .iter()
+                    .map(|(p, e)| {
+                        let mono_pat = match p {
+                            Pattern::EnumVariant { enum_name, variant_name, binding_names, span: pspan } => {
+                                let mono_name = if let Some(Type::Enum(tname)) = type_bindings.get(enum_name) {
+                                    tname.clone()
+                                } else if let Some(Type::Generic(n, args)) = type_bindings.get(enum_name) {
+                                    format!("{}_{}", n, args.iter().map(type_to_string).collect::<Vec<_>>().join("_"))
+                                } else {
+                                    enum_name.clone()
+                                };
+                                Pattern::EnumVariant {
+                                    enum_name: mono_name,
+                                    variant_name: variant_name.clone(),
+                                    binding_names: binding_names.clone(),
+                                    span: pspan.with_id(id),
+                                }
+                            }
+                            Pattern::CatchAll(pspan) => Pattern::CatchAll(pspan.with_id(id)),
+                            Pattern::Identifier(n, pspan) => Pattern::Identifier(n.clone(), pspan.with_id(id)),
+                            Pattern::Number(n, pspan) => Pattern::Number(*n, pspan.with_id(id)),
+                            Pattern::Int(n, pspan) => Pattern::Int(*n, pspan.with_id(id)),
+                            Pattern::String(s, pspan) => Pattern::String(s.clone(), pspan.with_id(id)),
+                            Pattern::Bool(b, pspan) => Pattern::Bool(*b, pspan.with_id(id)),
+                        };
+                        (mono_pat, e.monomorphize(type_bindings, id))
+                    })
+                    .collect(),
+                span: span.with_id(id),
+            },
+            Expr::Unary { operator, operand, span } => Expr::Unary {
+                operator: *operator,
+                operand: Box::new(operand.monomorphize(type_bindings, id)),
+                span: span.with_id(id),
+            },
+            Expr::If { condition, then_branch, else_branch, span } => Expr::If {
+                condition: Box::new(condition.monomorphize(type_bindings, id)),
+                then_branch: Box::new(then_branch.monomorphize(type_bindings, id)),
+                else_branch: else_branch.as_ref().map(|e| Box::new(e.monomorphize(type_bindings, id))),
+                span: span.with_id(id),
+            },
+            Expr::Assign { target, value, span } => Expr::Assign {
+                target: Box::new(target.monomorphize(type_bindings, id)),
+                value: Box::new(value.monomorphize(type_bindings, id)),
                 span: span.with_id(id),
             },
             Expr::Block(stmts, span) => Expr::Block(stmts.iter().map(|s| s.monomorphize(type_bindings, id)).collect(), span.with_id(id)),
@@ -638,6 +740,20 @@ impl Expr {
                 span: span.with_id(id),
             },
             Expr::Try(expr, span) => Expr::Try(Box::new(expr.monomorphize(type_bindings, id)), span.with_id(id)),
+            Expr::Cast { expr, target_type, span } => Expr::Cast {
+                expr: Box::new(expr.monomorphize(type_bindings, id)),
+                target_type: target_type.substitute_types(type_bindings),
+                span: span.with_id(id),
+            },
+            Expr::Closure { params, return_type, body, span } => Expr::Closure {
+                params: params
+                    .iter()
+                    .map(|(n, t)| (n.clone(), t.as_ref().map(|ty| ty.substitute_types(type_bindings))))
+                    .collect(),
+                return_type: return_type.as_ref().map(|ty| ty.substitute_types(type_bindings)),
+                body: Box::new(body.monomorphize(type_bindings, id)),
+                span: span.with_id(id),
+            },
             Expr::Index { object, index, span } => Expr::Index {
                 object: Box::new(object.monomorphize(type_bindings, id)),
                 index: Box::new(index.monomorphize(type_bindings, id)),
@@ -664,7 +780,12 @@ impl Expr {
                 arguments: arguments.iter().map(|a| a.monomorphize(type_bindings, id)).collect(),
                 span: span.with_id(id),
             },
-            _ => self.clone(),
+            Expr::Number(n, span) => Expr::Number(*n, span.with_id(id)),
+            Expr::Int(n, span) => Expr::Int(*n, span.with_id(id)),
+            Expr::String(s, span) => Expr::String(s.clone(), span.with_id(id)),
+            Expr::Bool(b, span) => Expr::Bool(*b, span.with_id(id)),
+            Expr::Identifier(s, span) => Expr::Identifier(s.clone(), span.with_id(id)),
+            Expr::Error(span) => Expr::Error(span.with_id(id)),
         }
     }
 }
@@ -738,8 +859,10 @@ impl Stmt {
             },
             Stmt::Return(expr_opt, span) => Stmt::Return(
                 expr_opt.as_ref().map(|e| e.monomorphize(type_bindings, id)),
-                *span,
+                span.with_id(id),
             ),
+            Stmt::Break(span) => Stmt::Break(span.with_id(id)),
+            Stmt::Continue(span) => Stmt::Continue(span.with_id(id)),
             Stmt::Impl { trait_name, target_name, type_params: _, methods, span } => Stmt::Impl {
                 trait_name: trait_name.clone(),
                 target_name: target_name.clone(), // will be renamed during monomorphization if generic
@@ -754,6 +877,70 @@ impl Stmt {
                 span: span.with_id(id),
             },
             _ => self.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_type_to_string_distinguishes_variants() {
+        assert_ne!(
+            type_to_string(&Type::Reference(Box::new(Type::Int), false)),
+            type_to_string(&Type::RawPointer(Box::new(Type::Bool), true))
+        );
+        assert_eq!(type_to_string(&Type::Native("HashMap".to_string())), "Native_HashMap");
+    }
+
+    #[test]
+    fn test_expr_substitute_handles_unary_and_try() {
+        let mut args = std::collections::HashMap::new();
+        args.insert("$x".to_string(), Expr::Int(5, Span::new(0, 1)));
+        let unary = Expr::Unary {
+            operator: UnaryOperator::Minus,
+            operand: Box::new(Expr::Identifier("$x".to_string(), Span::new(1, 3))),
+            span: Span::new(0, 3),
+        };
+        if let Expr::Unary { operand, .. } = unary.substitute(&args) {
+            assert_eq!(*operand, Expr::Int(5, Span::new(0, 1)));
+        } else {
+            panic!("Expected Unary");
+        }
+        let try_expr = Expr::Try(Box::new(Expr::Identifier("$x".to_string(), Span::new(0, 2))), Span::new(0, 3));
+        if let Expr::Try(inner, _) = try_expr.substitute(&args) {
+            assert_eq!(*inner, Expr::Int(5, Span::new(0, 1)));
+        } else {
+            panic!("Expected Try");
+        }
+    }
+
+    #[test]
+    fn test_expr_monomorphize_tags_if_unary_assign_and_leaves() {
+        let bindings = std::collections::HashMap::new();
+        let if_expr = Expr::If {
+            condition: Box::new(Expr::Bool(true, Span::new(0, 4))),
+            then_branch: Box::new(Expr::Unary {
+                operator: UnaryOperator::Minus,
+                operand: Box::new(Expr::Int(1, Span::new(5, 6))),
+                span: Span::new(4, 6),
+            }),
+            else_branch: Some(Box::new(Expr::Assign {
+                target: Box::new(Expr::Identifier("x".to_string(), Span::new(7, 8))),
+                value: Box::new(Expr::Int(2, Span::new(11, 12))),
+                span: Span::new(7, 12),
+            })),
+            span: Span::new(0, 12),
+        };
+        let mono = if_expr.monomorphize(&bindings, 42);
+        assert_eq!(mono.span().id, 42);
+        if let Expr::If { condition, then_branch, else_branch, .. } = mono {
+            assert_eq!(condition.span().id, 42);
+            assert_eq!(then_branch.span().id, 42);
+            assert_eq!(else_branch.unwrap().span().id, 42);
+        } else {
+            panic!("Expected If");
         }
     }
 }

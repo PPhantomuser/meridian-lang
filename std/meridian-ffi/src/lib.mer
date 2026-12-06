@@ -1,0 +1,30 @@
+// meridian-ffi: Safe wrapper around capability-gated C shared-library FFI.
+
+fn ffi_open(path: String) -> Result<Library, String> {
+    unsafe { dlopen(path) }
+}
+
+fn ffi_call_f64_f64(lib: Library, symbol: String, a: Number, b: Number) -> Result<Number, String> {
+    let args: VecDeque = vecdeque_new();
+    vecdeque_push_back(args, a);
+    vecdeque_push_back(args, b);
+    let fn_opt = unsafe { dlsym(lib, symbol, "f64,f64->f64") };
+    match fn_opt {
+        Option::Some(f) => {
+            let res = unsafe { dlcall(f, args)? };
+            Result::Ok(res)
+        }
+        Option::None => {
+            Result::Err("Symbol not found: " + symbol)
+        }
+    }
+}
+
+#[test]
+fn test_meridian_ffi_missing_lib_returns_err() {
+    let res = ffi_open("/nonexistent/libmeridian_missing.dylib");
+    match res {
+        Result::Ok(_) => { assert(false); }
+        Result::Err(msg) => { assert(len(msg) > 0); }
+    }
+}

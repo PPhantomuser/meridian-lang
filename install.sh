@@ -59,11 +59,19 @@ mkdir -p "$INSTALL_DIR"
 
 if curl -sSfL "$DOWNLOAD_URL" -o "$INSTALL_DIR/$BIN_NAME"; then
     chmod +x "$INSTALL_DIR/$BIN_NAME"
-    echo ">> Successfully downloaded."
+    echo ">> Successfully downloaded $BIN_NAME."
 else
     echo "Error: Failed to download from $DOWNLOAD_URL"
     echo "Make sure the release exists on GitHub!"
     exit 1
+fi
+
+if [ "$OS" != "windows" ]; then
+    RUNTIME_FILE="libmeridian_runtime-${OS}-${ARCH}.a"
+    RUNTIME_URL="https://github.com/${REPO}/releases/latest/download/${RUNTIME_FILE}"
+    if curl -sSfL "$RUNTIME_URL" -o "$INSTALL_DIR/libmeridian_runtime.a" 2>/dev/null; then
+        echo ">> Successfully downloaded AOT runtime staticlib."
+    fi
 fi
 
 # Add to PATH

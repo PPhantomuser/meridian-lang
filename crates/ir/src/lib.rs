@@ -48,6 +48,11 @@ pub enum Opcode {
     ExtractEnum(Register, Register, usize), // dest_start, obj (gets inner values), count
     TryUnwrap(Register, Register),     // dest, src (unwraps Ok, returns if Err)
     Neg(Register, Register, bool),     // dest, src, is_float
+    CastInt(Register, Register, bool), // dest, src, from_float
+    CastNumber(Register, Register),    // dest, src (Int/Number -> Number)
+    MakeClosure(Register, String, Register, usize), // dest, fn_name, cap_start, cap_count
+    CallClosure(Register, Register, Register, usize), // dest, closure_reg, arg_start, arg_count
+    LoadCapture(Register, Register, usize), // dest, env_reg, cap_idx
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +93,7 @@ pub struct Compiler {
     program_ir: ProgramIR,
     current_chunk: Chunk,
     next_reg: Register,
+    async_counter: usize,
     locals: HashMap<String, Register>,
     loop_contexts: Vec<LoopContext>,
     type_map: HashMap<meridian_diagnostics::Span, meridian_ast::Type>,
@@ -97,8 +103,8 @@ pub struct Compiler {
 
 #[derive(Debug, Clone)]
 struct LoopContext {
-    start_offset: Offset,
     break_patches: Vec<usize>,
+    continue_patches: Vec<usize>,
 }
 
 impl Compiler {
@@ -109,14 +115,17 @@ impl Compiler {
         struct_layouts: HashMap<String, Vec<String>>,
         enum_layouts: HashMap<String, Vec<String>>,
     ) -> Self {
-        let mut program_ir = ProgramIR::default();
-        program_ir.struct_layouts = struct_layouts;
-        program_ir.enum_layouts = enum_layouts;
+        let program_ir = ProgramIR {
+            struct_layouts,
+            enum_layouts,
+            ..Default::default()
+        };
 
         Self {
             program_ir,
             current_chunk: Chunk::default(),
             next_reg: 0,
+            async_counter: 0,
             locals: HashMap::new(),
             loop_contexts: Vec::new(),
             type_map,
@@ -221,7 +230,9 @@ impl Compiler {
             }
             Stmt::Let { name, initializer, .. } => {
                 let val_reg = self.compile_expr(initializer);
-                self.locals.insert(name.clone(), val_reg);
+                let var_reg = self.alloc_reg();
+                self.current_chunk.instructions.push(Opcode::Move(var_reg, val_reg));
+                self.locals.insert(name.clone(), var_reg);
             }
             Stmt::Print(expr, _) => {
                 let print_type = if let Some(ty) = self.type_map.get(&expr.span()) {
@@ -249,13 +260,16 @@ impl Compiler {
                 self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0)); // patch later
                 
                 self.loop_contexts.push(LoopContext {
-                    start_offset,
                     break_patches: Vec::new(),
+                    continue_patches: Vec::new(),
                 });
                 
                 self.compile_expr(body);
                 
                 let loop_ctx = self.loop_contexts.pop().unwrap();
+                for patch_idx in loop_ctx.continue_patches {
+                    self.current_chunk.instructions[patch_idx] = Opcode::Jump(start_offset);
+                }
                 self.current_chunk.instructions.push(Opcode::Jump(start_offset));
                 
                 let end_offset = self.current_chunk.instructions.len();
@@ -274,7 +288,10 @@ impl Compiler {
                 
                 let start_reg = self.compile_expr(start_expr);
                 let end_reg = self.compile_expr(end_expr);
+                let is_float = self.type_map.get(&start_expr.span()) == Some(&Type::Number)
+                    || self.type_map.get(&end_expr.span()) == Some(&Type::Number);
                 
+                let saved_locals = self.locals.clone();
                 let iter_reg = self.alloc_reg();
                 self.locals.insert(iterator.clone(), iter_reg);
                 self.current_chunk.instructions.push(Opcode::Move(iter_reg, start_reg));
@@ -284,28 +301,34 @@ impl Compiler {
                 // condition: iter < end (or <= if inclusive)
                 let cond_reg = self.alloc_reg();
                 if inclusive {
-                    self.current_chunk.instructions.push(Opcode::Le(cond_reg, iter_reg, end_reg, false));
+                    self.current_chunk.instructions.push(Opcode::Le(cond_reg, iter_reg, end_reg, is_float));
                 } else {
-                    self.current_chunk.instructions.push(Opcode::Lt(cond_reg, iter_reg, end_reg, false));
+                    self.current_chunk.instructions.push(Opcode::Lt(cond_reg, iter_reg, end_reg, is_float));
                 }
                 
                 let jump_if_false_idx = self.current_chunk.instructions.len();
                 self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0)); // patch later
                 
                 self.loop_contexts.push(LoopContext {
-                    start_offset: loop_start_offset,
                     break_patches: Vec::new(),
+                    continue_patches: Vec::new(),
                 });
                 
                 self.compile_expr(body);
                 
+                let continue_offset = self.current_chunk.instructions.len();
+                let loop_ctx = self.loop_contexts.pop().unwrap();
+                for patch_idx in loop_ctx.continue_patches {
+                    self.current_chunk.instructions[patch_idx] = Opcode::Jump(continue_offset);
+                }
+
                 // increment iter
-                let one_idx = self.current_chunk.add_constant(ConstValue::Number(1.0));
+                let one_const = if is_float { ConstValue::Number(1.0) } else { ConstValue::Int(1) };
+                let one_idx = self.current_chunk.add_constant(one_const);
                 let one_reg = self.alloc_reg();
                 self.current_chunk.instructions.push(Opcode::LoadConst(one_reg, one_idx));
-                self.current_chunk.instructions.push(Opcode::Add(iter_reg, iter_reg, one_reg, false));
+                self.current_chunk.instructions.push(Opcode::Add(iter_reg, iter_reg, one_reg, is_float));
                 
-                let loop_ctx = self.loop_contexts.pop().unwrap();
                 self.current_chunk.instructions.push(Opcode::Jump(loop_start_offset));
                 
                 let end_offset = self.current_chunk.instructions.len();
@@ -314,6 +337,7 @@ impl Compiler {
                 for patch_idx in loop_ctx.break_patches {
                     self.current_chunk.instructions[patch_idx] = Opcode::Jump(end_offset);
                 }
+                self.locals = saved_locals;
             }
             Stmt::Break(_) => {
                 let jump_idx = self.current_chunk.instructions.len();
@@ -323,9 +347,10 @@ impl Compiler {
                 }
             }
             Stmt::Continue(_) => {
-                if let Some(ctx) = self.loop_contexts.last() {
-                    let start = ctx.start_offset;
-                    self.current_chunk.instructions.push(Opcode::Jump(start));
+                let jump_idx = self.current_chunk.instructions.len();
+                self.current_chunk.instructions.push(Opcode::Jump(0)); // patch later
+                if let Some(ctx) = self.loop_contexts.last_mut() {
+                    ctx.continue_patches.push(jump_idx);
                 }
             }
             Stmt::Return(expr_opt, _) => {
@@ -388,10 +413,38 @@ impl Compiler {
                 let left_reg = self.compile_expr(left);
                 let right_reg = self.compile_expr(right);
                 let dest = self.alloc_reg();
-                let is_float = if let Some(ty) = self.type_map.get(span) {
-                    *ty == meridian_ast::Type::Number
+                let left_ty = self.type_map.get(&left.span());
+                let right_ty = self.type_map.get(&right.span());
+                if left_ty == Some(&Type::String) || right_ty == Some(&Type::String) {
+                    let helper = match operator {
+                        BinaryOperator::Add => Some("string_concat"),
+                        BinaryOperator::Equal => Some("string_eq"),
+                        BinaryOperator::NotEqual => Some("string_ne"),
+                        _ => None,
+                    };
+                    if let Some(fn_name) = helper {
+                        let arg_start = self.alloc_reg();
+                        self.alloc_reg();
+                        self.current_chunk.instructions.push(Opcode::Move(arg_start, left_reg));
+                        self.current_chunk.instructions.push(Opcode::Move(arg_start + 1, right_reg));
+                        self.current_chunk.instructions.push(Opcode::Call(dest, fn_name.to_string(), arg_start, 2));
+                        return dest;
+                    }
+                }
+                let is_comparison = matches!(
+                    operator,
+                    BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::LessThan
+                        | BinaryOperator::LessThanEqual
+                        | BinaryOperator::GreaterThan
+                        | BinaryOperator::GreaterThanEqual
+                );
+                let is_float = if is_comparison {
+                    self.type_map.get(&left.span()) == Some(&Type::Number)
+                        || self.type_map.get(&right.span()) == Some(&Type::Number)
                 } else {
-                    false
+                    self.type_map.get(span) == Some(&Type::Number)
                 };
                 
                 let op = match operator {
@@ -411,25 +464,55 @@ impl Compiler {
             }
             Expr::Call { callee, arguments, span: _ } => {
                 if let Expr::Identifier(name, callee_span) = &**callee {
-                    let actual_name = self.resolved_names.get(callee_span).unwrap_or(name).clone();
+                    if !self.locals.contains_key(name) {
+                        let mut actual_name = self.resolved_names.get(callee_span).unwrap_or(name).clone();
+                        if actual_name == "len" && arguments.len() == 1 {
+                            match self.type_map.get(&arguments[0].span()) {
+                                Some(Type::Array(_)) => actual_name = "array_len".to_string(),
+                                Some(Type::String) => actual_name = "string_len".to_string(),
+                                _ => {}
+                            }
+                        } else if actual_name == "assert_eq" && arguments.len() == 2 {
+                            if self.type_map.get(&arguments[0].span()) == Some(&Type::String) {
+                                actual_name = "assert_eq_str".to_string();
+                            }
+                        } else if actual_name == "hashmap_insert" && arguments.len() == 3 {
+                            match self.type_map.get(&arguments[2].span()) {
+                                Some(Type::String) => actual_name = "hashmap_insert_str".to_string(),
+                                Some(Type::Int) => actual_name = "hashmap_insert_int".to_string(),
+                                _ => {}
+                            }
+                        }
 
-                    let mut arg_regs = Vec::new();
-                    for arg in arguments {
-                        arg_regs.push(self.compile_expr(arg));
+                        let mut arg_regs = Vec::new();
+                        for arg in arguments {
+                            arg_regs.push(self.compile_expr(arg));
+                        }
+
+                        let arg_start = self.alloc_reg();
+                        for (i, reg) in arg_regs.iter().enumerate() {
+                            if i > 0 { self.alloc_reg(); }
+                            self.current_chunk.instructions.push(Opcode::Move(arg_start + i, *reg));
+                        }
+
+                        let dest = self.alloc_reg();
+                        self.current_chunk.instructions.push(Opcode::Call(dest, actual_name, arg_start, arguments.len()));
+                        return dest;
                     }
-                    
-                    let arg_start = self.alloc_reg();
-                    for (i, reg) in arg_regs.iter().enumerate() {
-                        if i > 0 { self.alloc_reg(); }
-                        self.current_chunk.instructions.push(Opcode::Move(arg_start + i, *reg));
-                    }
-                    
-                    let dest = self.alloc_reg();
-                    self.current_chunk.instructions.push(Opcode::Call(dest, actual_name, arg_start, arguments.len()));
-                    dest
-                } else {
-                    unimplemented!("Calls only supported on identifiers");
                 }
+                let closure_reg = self.compile_expr(callee);
+                let mut arg_regs = Vec::new();
+                for arg in arguments {
+                    arg_regs.push(self.compile_expr(arg));
+                }
+                let arg_start = self.alloc_reg();
+                for (i, reg) in arg_regs.iter().enumerate() {
+                    if i > 0 { self.alloc_reg(); }
+                    self.current_chunk.instructions.push(Opcode::Move(arg_start + i, *reg));
+                }
+                let dest = self.alloc_reg();
+                self.current_chunk.instructions.push(Opcode::CallClosure(dest, closure_reg, arg_start, arguments.len()));
+                dest
             }
             Expr::MethodCall { object, method_name, arguments, span } => {
                 let actual_name = self.resolved_names.get(span)
@@ -447,13 +530,39 @@ impl Compiler {
                     arg_regs.push(self.compile_expr(arg));
                 }
 
+                let dest = self.alloc_reg();
+                if actual_name == "__builtin_is_variant_0" {
+                    self.current_chunk.instructions.push(Opcode::CheckEnum(dest, obj_reg, 0));
+                    return dest;
+                }
+                if actual_name == "__builtin_is_variant_1" {
+                    self.current_chunk.instructions.push(Opcode::CheckEnum(dest, obj_reg, 1));
+                    return dest;
+                }
+                if actual_name == "__builtin_unwrap_or" {
+                    let check_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::CheckEnum(check_reg, obj_reg, 0));
+                    let jump_if_false = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::JumpIfFalse(check_reg, 0));
+                    let extracted = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::ExtractEnum(extracted, obj_reg, 1));
+                    self.current_chunk.instructions.push(Opcode::Move(dest, extracted));
+                    let jump_end = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::Jump(0));
+                    let else_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_if_false] = Opcode::JumpIfFalse(check_reg, else_offset);
+                    self.current_chunk.instructions.push(Opcode::Move(dest, arg_regs[1]));
+                    let end_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_end] = Opcode::Jump(end_offset);
+                    return dest;
+                }
+
                 let arg_start = self.alloc_reg();
                 for (i, reg) in arg_regs.iter().enumerate() {
                     if i > 0 { self.alloc_reg(); }
                     self.current_chunk.instructions.push(Opcode::Move(arg_start + i, *reg));
                 }
 
-                let dest = self.alloc_reg();
                 self.current_chunk.instructions.push(Opcode::Call(dest, actual_name, arg_start, arg_regs.len()));
                 dest
             }
@@ -485,6 +594,8 @@ impl Compiler {
             Expr::Match { value, arms, .. } => {
                 let val_reg = self.compile_expr(value);
                 let dest = self.alloc_reg();
+                let init_idx = self.current_chunk.add_constant(ConstValue::Int(0));
+                self.current_chunk.instructions.push(Opcode::LoadConst(dest, init_idx));
                 
                 let mut end_jumps = Vec::new();
                 
@@ -502,8 +613,22 @@ impl Compiler {
                             self.locals = old_locals;
                             break; // CatchAll must be last semantically
                         }
-                        Pattern::EnumVariant { enum_name, variant_name, binding_names, .. } => {
-                            let variants = self.program_ir.enum_layouts.get(enum_name).unwrap();
+                        Pattern::Identifier(name, _) => {
+                            let bind_reg = self.alloc_reg();
+                            self.current_chunk.instructions.push(Opcode::Move(bind_reg, val_reg));
+                            self.locals.insert(name.clone(), bind_reg);
+                            let res_reg = self.compile_expr(expr);
+                            self.current_chunk.instructions.push(Opcode::Move(dest, res_reg));
+                            let jmp_end = self.current_chunk.instructions.len();
+                            self.current_chunk.instructions.push(Opcode::Jump(0));
+                            end_jumps.push(jmp_end);
+
+                            self.locals = old_locals;
+                            break; // Variable binding is irrefutable
+                        }
+                        Pattern::EnumVariant { enum_name, variant_name, binding_names, span: pspan } => {
+                            let actual_enum = self.resolved_names.get(pspan).unwrap_or(enum_name);
+                            let variants = self.program_ir.enum_layouts.get(actual_enum).unwrap();
                             let variant_idx = variants.iter().position(|v| v == variant_name).unwrap();
                             
                             let check_reg = self.alloc_reg();
@@ -573,8 +698,47 @@ impl Compiler {
                             let next_offset = self.current_chunk.instructions.len();
                             self.current_chunk.instructions[jmp_next] = Opcode::JumpIfFalse(check_reg, next_offset);
                         }
-                        _ => {
-                            unimplemented!("Pattern matching for other types in IR");
+                        Pattern::Bool(b, _) => {
+                            let bool_reg = self.alloc_reg();
+                            let const_idx = self.current_chunk.add_constant(ConstValue::Bool(*b));
+                            self.current_chunk.instructions.push(Opcode::LoadConst(bool_reg, const_idx));
+
+                            let check_reg = self.alloc_reg();
+                            self.current_chunk.instructions.push(Opcode::Eq(check_reg, val_reg, bool_reg, false));
+
+                            let jmp_next = self.current_chunk.instructions.len();
+                            self.current_chunk.instructions.push(Opcode::JumpIfFalse(check_reg, 0));
+
+                            let res_reg = self.compile_expr(expr);
+                            self.current_chunk.instructions.push(Opcode::Move(dest, res_reg));
+
+                            let jmp_end = self.current_chunk.instructions.len();
+                            self.current_chunk.instructions.push(Opcode::Jump(0));
+                            end_jumps.push(jmp_end);
+
+                            let next_offset = self.current_chunk.instructions.len();
+                            self.current_chunk.instructions[jmp_next] = Opcode::JumpIfFalse(check_reg, next_offset);
+                        }
+                        Pattern::String(s, _) => {
+                            let str_reg = self.alloc_reg();
+                            let const_idx = self.current_chunk.add_constant(ConstValue::String(s.clone()));
+                            self.current_chunk.instructions.push(Opcode::LoadConst(str_reg, const_idx));
+
+                            let check_reg = self.alloc_reg();
+                            self.current_chunk.instructions.push(Opcode::Eq(check_reg, val_reg, str_reg, false));
+
+                            let jmp_next = self.current_chunk.instructions.len();
+                            self.current_chunk.instructions.push(Opcode::JumpIfFalse(check_reg, 0));
+
+                            let res_reg = self.compile_expr(expr);
+                            self.current_chunk.instructions.push(Opcode::Move(dest, res_reg));
+
+                            let jmp_end = self.current_chunk.instructions.len();
+                            self.current_chunk.instructions.push(Opcode::Jump(0));
+                            end_jumps.push(jmp_end);
+
+                            let next_offset = self.current_chunk.instructions.len();
+                            self.current_chunk.instructions[jmp_next] = Opcode::JumpIfFalse(check_reg, next_offset);
                         }
                     }
                     self.locals = old_locals;
@@ -598,12 +762,16 @@ impl Compiler {
                 let actual_name = self.resolved_names.get(span).unwrap_or(name).clone();
                 let field_names = self.program_ir.struct_layouts.get(&actual_name).unwrap().clone();
                 
-                let start_reg = self.alloc_reg();
-                for (i, expected_fname) in field_names.iter().enumerate() {
+                let mut compiled_fields = Vec::with_capacity(field_names.len());
+                for expected_fname in &field_names {
                     let (_, expr) = fields.iter().find(|(n, _)| n == expected_fname).unwrap();
-                    let val_reg = self.compile_expr(expr);
-                    if i > 0 { self.alloc_reg(); }
-                    self.current_chunk.instructions.push(Opcode::Move(start_reg + i, val_reg));
+                    compiled_fields.push(self.compile_expr(expr));
+                }
+
+                let start_reg = self.next_reg;
+                for val_reg in compiled_fields {
+                    let slot_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(slot_reg, val_reg));
                 }
                 
                 let dest = self.alloc_reg();
@@ -690,6 +858,9 @@ impl Compiler {
                 if let Some(else_branch) = else_branch {
                     let false_reg = self.compile_expr(else_branch);
                     self.current_chunk.instructions.push(Opcode::Move(dest, false_reg));
+                } else {
+                    let zero_idx = self.current_chunk.add_constant(ConstValue::Int(0));
+                    self.current_chunk.instructions.push(Opcode::LoadConst(dest, zero_idx));
                 }
                 
                 let end_offset = self.current_chunk.instructions.len();
@@ -714,6 +885,7 @@ impl Compiler {
                 }
             }
             Expr::Block(statements, _) => {
+                let saved_locals = self.locals.clone();
                 let mut ret_reg = None;
                 for (i, stmt) in statements.iter().enumerate() {
                     let is_last = i == statements.len() - 1;
@@ -726,6 +898,7 @@ impl Compiler {
                         }
                     }
                 }
+                self.locals = saved_locals;
                 if let Some(reg) = ret_reg {
                     reg
                 } else {
@@ -736,7 +909,66 @@ impl Compiler {
                 }
             }
             Expr::Error(_) => { 0 },
+            Expr::Closure { params, body, .. } => {
+                let mut bound: std::collections::HashSet<String> =
+                    params.iter().map(|(n, _)| n.clone()).collect();
+                let mut captures = Vec::new();
+                Self::collect_captures_expr(body, &mut bound, &self.locals, &mut captures);
+
+                let closure_id = self.async_counter;
+                self.async_counter += 1;
+                let fn_name = format!("__closure_{}", closure_id);
+
+                let saved_chunk = std::mem::take(&mut self.current_chunk);
+                let saved_next_reg = self.next_reg;
+                let saved_locals = self.locals.clone();
+                let saved_loops = std::mem::take(&mut self.loop_contexts);
+
+                self.current_chunk = Chunk::default();
+                self.next_reg = 0;
+                self.locals.clear();
+
+                let env_reg = self.alloc_reg();
+                for (param_name, _) in params {
+                    let r = self.alloc_reg();
+                    self.locals.insert(param_name.clone(), r);
+                }
+                for (cap_idx, cap_name) in captures.iter().enumerate() {
+                    let cap_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadCapture(cap_reg, env_reg, cap_idx));
+                    self.locals.insert(cap_name.clone(), cap_reg);
+                }
+
+                let body_reg = self.compile_expr(body);
+                self.current_chunk.instructions.push(Opcode::Return(body_reg));
+                let closure_chunk = std::mem::take(&mut self.current_chunk);
+                self.program_ir.functions.insert(
+                    fn_name.clone(),
+                    (closure_chunk, false, 1 + params.len()),
+                );
+
+                self.current_chunk = saved_chunk;
+                self.next_reg = saved_next_reg;
+                self.locals = saved_locals;
+                self.loop_contexts = saved_loops;
+
+                let cap_start = self.alloc_reg();
+                for (i, cap_name) in captures.iter().enumerate() {
+                    if i > 0 { self.alloc_reg(); }
+                    let src_reg = *self.locals.get(cap_name).unwrap();
+                    self.current_chunk.instructions.push(Opcode::Move(cap_start + i, src_reg));
+                }
+                let dest = self.alloc_reg();
+                self.current_chunk.instructions.push(Opcode::MakeClosure(
+                    dest,
+                    fn_name,
+                    cap_start,
+                    captures.len(),
+                ));
+                dest
+            }
             Expr::UnsafeBlock { statements, .. } => {
+                let saved_locals = self.locals.clone();
                 let mut ret_reg = None;
                 for (i, stmt) in statements.iter().enumerate() {
                     let is_last = i == statements.len() - 1;
@@ -749,6 +981,7 @@ impl Compiler {
                         }
                     }
                 }
+                self.locals = saved_locals;
                 if let Some(reg) = ret_reg {
                     reg
                 } else {
@@ -777,26 +1010,33 @@ impl Compiler {
                 dest_reg
             }
             Expr::AsyncBlock { statements, .. } => {
-                let synthetic_name = format!("__async_block_{}", self.next_reg);
+                let id = self.async_counter;
+                self.async_counter += 1;
+                let synthetic_name = format!("__async_block_{}", id);
                 let saved_chunk = std::mem::take(&mut self.current_chunk);
                 let saved_next_reg = self.next_reg;
                 let saved_locals = std::mem::take(&mut self.locals);
 
                 self.next_reg = 0;
-                let mut last_ret = 0;
-                for stmt in statements {
+                let mut last_ret = None;
+                for (i, stmt) in statements.iter().enumerate() {
+                    let is_last = i == statements.len() - 1;
                     if let meridian_ast::Stmt::Expr(e) = stmt {
-                        last_ret = self.compile_expr(e);
-                    } else if let meridian_ast::Stmt::Let { initializer, name, .. } = stmt {
-                        let val_reg = self.compile_expr(initializer);
-                        let local_reg = self.alloc_reg();
-                        self.current_chunk.instructions.push(Opcode::Move(local_reg, val_reg));
-                        self.locals.insert(name.clone(), local_reg);
+                        if is_last {
+                            last_ret = Some(self.compile_expr(e));
+                            continue;
+                        }
                     }
-                    // For brevity, simple compilation here.
+                    self.compile_stmt(stmt);
                 }
+                let ret_reg = last_ret.unwrap_or_else(|| {
+                    let idx = self.current_chunk.add_constant(ConstValue::Int(0));
+                    let reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(reg, idx));
+                    reg
+                });
                 
-                self.current_chunk.instructions.push(Opcode::Return(last_ret));
+                self.current_chunk.instructions.push(Opcode::Return(ret_reg));
                 let compiled_fn = std::mem::take(&mut self.current_chunk);
                 
                 // insert it as an async function
@@ -828,6 +1068,23 @@ impl Compiler {
                 self.current_chunk.instructions.push(Opcode::TryUnwrap(dest_reg, inner_reg));
                 dest_reg
             }
+            Expr::Cast { expr, target_type, .. } => {
+                let inner_reg = self.compile_expr(expr);
+                let src_ty = self.type_map.get(&expr.span()).cloned();
+                if src_ty.as_ref() == Some(target_type) {
+                    return inner_reg;
+                }
+                let dest_reg = self.alloc_reg();
+                match target_type {
+                    Type::Int => {
+                        let from_float = src_ty == Some(Type::Number);
+                        self.current_chunk.instructions.push(Opcode::CastInt(dest_reg, inner_reg, from_float));
+                    }
+                    Type::Number => self.current_chunk.instructions.push(Opcode::CastNumber(dest_reg, inner_reg)),
+                    _ => self.current_chunk.instructions.push(Opcode::Move(dest_reg, inner_reg)),
+                }
+                dest_reg
+            }
             Expr::MacroCall { macro_name, arguments, .. } => {
                 if let Some((params, body)) = self.program_ir.macros.get(macro_name).cloned() {
                     let mut args_map = std::collections::HashMap::new();
@@ -841,5 +1098,243 @@ impl Compiler {
                 }
             }
         }
+    }
+
+    fn collect_captures_stmt(
+        stmt: &Stmt,
+        bound: &mut std::collections::HashSet<String>,
+        outer_locals: &HashMap<String, Register>,
+        out: &mut Vec<String>,
+    ) {
+        match stmt {
+            Stmt::Let { name, initializer, .. } => {
+                Self::collect_captures_expr(initializer, bound, outer_locals, out);
+                bound.insert(name.clone());
+            }
+            Stmt::Return(Some(e), _) | Stmt::Print(e, _) | Stmt::Expr(e) => {
+                Self::collect_captures_expr(e, bound, outer_locals, out);
+            }
+            Stmt::While { condition, body, .. } => {
+                Self::collect_captures_expr(condition, bound, outer_locals, out);
+                Self::collect_captures_expr(body, bound, outer_locals, out);
+            }
+            Stmt::For { iterator, iterable, body, .. } => {
+                Self::collect_captures_expr(iterable, bound, outer_locals, out);
+                let mut inner_bound = bound.clone();
+                inner_bound.insert(iterator.clone());
+                Self::collect_captures_expr(body, &mut inner_bound, outer_locals, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_captures_expr(
+        expr: &Expr,
+        bound: &mut std::collections::HashSet<String>,
+        outer_locals: &HashMap<String, Register>,
+        out: &mut Vec<String>,
+    ) {
+        match expr {
+            Expr::Identifier(name, _) => {
+                if !bound.contains(name)
+                    && outer_locals.contains_key(name)
+                    && !out.contains(name)
+                {
+                    out.push(name.clone());
+                }
+            }
+            Expr::Binary { left, right, .. }
+            | Expr::Assign { target: left, value: right, .. }
+            | Expr::Index { object: left, index: right, .. }
+            | Expr::Range { start: left, end: right, .. } => {
+                Self::collect_captures_expr(left, bound, outer_locals, out);
+                Self::collect_captures_expr(right, bound, outer_locals, out);
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Group(operand, _)
+            | Expr::Try(operand, _)
+            | Expr::Cast { expr: operand, .. }
+            | Expr::Borrow { expr: operand, .. }
+            | Expr::Dereference { expr: operand, .. }
+            | Expr::Await { expr: operand, .. }
+            | Expr::Spawn { expr: operand, .. }
+            | Expr::FieldAccess { object: operand, .. } => {
+                Self::collect_captures_expr(operand, bound, outer_locals, out);
+            }
+            Expr::FieldAssign { object, value, .. } => {
+                Self::collect_captures_expr(object, bound, outer_locals, out);
+                Self::collect_captures_expr(value, bound, outer_locals, out);
+            }
+            Expr::If { condition, then_branch, else_branch, .. } => {
+                Self::collect_captures_expr(condition, bound, outer_locals, out);
+                Self::collect_captures_expr(then_branch, bound, outer_locals, out);
+                if let Some(eb) = else_branch {
+                    Self::collect_captures_expr(eb, bound, outer_locals, out);
+                }
+            }
+            Expr::Call { callee, arguments, .. } => {
+                Self::collect_captures_expr(callee, bound, outer_locals, out);
+                for arg in arguments {
+                    Self::collect_captures_expr(arg, bound, outer_locals, out);
+                }
+            }
+            Expr::MethodCall { object, arguments, .. } => {
+                Self::collect_captures_expr(object, bound, outer_locals, out);
+                for arg in arguments {
+                    Self::collect_captures_expr(arg, bound, outer_locals, out);
+                }
+            }
+            Expr::ArrayInit { elements, .. } | Expr::EnumInit { values: elements, .. } => {
+                for el in elements {
+                    Self::collect_captures_expr(el, bound, outer_locals, out);
+                }
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, val) in fields {
+                    Self::collect_captures_expr(val, bound, outer_locals, out);
+                }
+            }
+            Expr::Match { value, arms, .. } => {
+                Self::collect_captures_expr(value, bound, outer_locals, out);
+                for (pat, arm_expr) in arms {
+                    let mut arm_bound = bound.clone();
+                    match pat {
+                        meridian_ast::Pattern::Identifier(n, _) => {
+                            arm_bound.insert(n.clone());
+                        }
+                        meridian_ast::Pattern::EnumVariant { binding_names, .. } => {
+                            for b in binding_names {
+                                arm_bound.insert(b.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    Self::collect_captures_expr(arm_expr, &mut arm_bound, outer_locals, out);
+                }
+            }
+            Expr::Block(stmts, _)
+            | Expr::AsyncBlock { statements: stmts, .. }
+            | Expr::UnsafeBlock { statements: stmts, .. } => {
+                let mut block_bound = bound.clone();
+                for s in stmts {
+                    Self::collect_captures_stmt(s, &mut block_bound, outer_locals, out);
+                }
+            }
+            Expr::Closure { params, body, .. } => {
+                let mut inner_bound = bound.clone();
+                for (p, _) in params {
+                    inner_bound.insert(p.clone());
+                }
+                Self::collect_captures_expr(body, &mut inner_bound, outer_locals, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_lexer::Lexer;
+    use meridian_parser::Parser;
+    use meridian_semantic::SemanticAnalyzer;
+
+    fn compile_src(src: &str) -> ProgramIR {
+        let mut parser = Parser::new(Lexer::new(src));
+        let mut program = parser.parse_program();
+        assert!(parser.diagnostics.is_empty(), "Parser errors: {:?}", parser.diagnostics);
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.analyze_program(&program);
+        assert!(analyzer.diagnostics.is_empty(), "Semantic errors: {:?}", analyzer.diagnostics);
+        program.statements.extend(analyzer.get_monomorphized_statements());
+        let struct_layouts = analyzer.get_struct_layouts();
+        let enum_layouts = analyzer.get_enum_layouts();
+        let compiler = Compiler::new(
+            analyzer.type_map,
+            analyzer.resolved_names,
+            analyzer.auto_borrows,
+            struct_layouts,
+            enum_layouts,
+        );
+        compiler.compile(&program)
+    }
+
+    #[test]
+    fn test_let_does_not_alias_register() {
+        let ir = compile_src(
+            r#"
+            let x = 5;
+            let mut y = x;
+            y = 10;
+            "#,
+        );
+        let moves = ir
+            .main_chunk
+            .instructions
+            .iter()
+            .filter(|op| matches!(op, Opcode::Move(_, _)))
+            .count();
+        assert!(moves >= 2, "Expected Move for let bindings to avoid register aliasing");
+    }
+
+    #[test]
+    fn test_float_comparison_sets_is_float_true() {
+        let ir = compile_src(
+            r#"
+            let b = 1.5 < 2.5;
+            "#,
+        );
+        assert!(ir
+            .main_chunk
+            .instructions
+            .iter()
+            .any(|op| matches!(op, Opcode::Lt(_, _, _, true))));
+    }
+
+    #[test]
+    fn test_for_continue_jumps_to_increment_not_start() {
+        let ir = compile_src(
+            r#"
+            for i in 0.0..3.0 {
+                if i == 1.0 {
+                    continue;
+                }
+            }
+            "#,
+        );
+        let lt_idx = ir
+            .main_chunk
+            .instructions
+            .iter()
+            .position(|op| matches!(op, Opcode::Lt(_, _, _, true)))
+            .expect("Expected float Lt");
+        let add_idx = ir
+            .main_chunk
+            .instructions
+            .iter()
+            .position(|op| matches!(op, Opcode::Add(_, _, _, true)))
+            .expect("Expected float Add increment");
+        let continue_jumps_after_lt = ir.main_chunk.instructions.iter().any(|op| match op {
+            Opcode::Jump(target) => *target > lt_idx && *target <= add_idx,
+            _ => false,
+        });
+        assert!(continue_jumps_after_lt, "continue must jump to increment, not loop condition");
+    }
+
+    #[test]
+    fn test_match_supports_bool_string_and_identifier_patterns() {
+        let ir = compile_src(
+            r#"
+            let a = match true {
+                true => { 1 }
+                false => { 0 }
+            };
+            let b = match "hi" {
+                "hi" => { 10 }
+                other => { 20 }
+            };
+            "#,
+        );
+        assert!(!ir.main_chunk.instructions.is_empty());
     }
 }

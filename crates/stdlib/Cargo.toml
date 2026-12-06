@@ -7,3 +7,6 @@ edition = "2021"
 libloading = "0.8"
 meridian_vm = { path = "../vm" }
 serde_json.workspace = true
+
+[dev-dependencies]
+meridian_ir = { path = "../ir" }

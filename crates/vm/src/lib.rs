@@ -15,6 +15,7 @@ pub enum Value {
     Struct(String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>),
     Array(std::sync::Arc<std::sync::Mutex<Vec<Value>>>),
     Enum(usize, Vec<Value>),
+    Closure(String, std::sync::Arc<Vec<Value>>),
     Error(String),
 }
 
@@ -68,6 +69,7 @@ impl std::fmt::Display for Value {
                 }
                 write!(f, " }}")
             }
+            Value::Closure(name, _) => write!(f, "<closure {}>", name),
             Value::Error(msg) => write!(f, "<Error: {}>", msg),
         }
     }
@@ -88,6 +90,7 @@ impl PartialEq for Value {
             (Value::Struct(_, a), Value::Struct(_, b)) => std::sync::Arc::ptr_eq(a, b),
             (Value::Array(a), Value::Array(b)) => std::sync::Arc::ptr_eq(a, b),
             (Value::Enum(idx1, val1), Value::Enum(idx2, val2)) => idx1 == idx2 && val1 == val2,
+            (Value::Closure(n1, c1), Value::Closure(n2, c2)) => n1 == n2 && std::sync::Arc::ptr_eq(c1, c2),
             (Value::Error(a), Value::Error(b)) => a == b,
             _ => false,
         }
@@ -162,6 +165,10 @@ impl VM {
     pub fn run(&mut self, program_ir: &ProgramIR) -> Result<(), RuntimeError> {
         self.functions = program_ir.functions.clone();
         self.extern_functions = program_ir.extern_functions.clone();
+        self.tasks.clear();
+        self.ready_queue.clear();
+        self.coverage.clear();
+        self.next_task_id = 1;
         
         let main_task = Task {
             id: 0,
@@ -222,16 +229,34 @@ impl VM {
 
     fn execute(&mut self) -> Result<(), RuntimeError> {
         while let Some(task_id) = self.ready_queue.pop_front() {
-            let mut task = self.tasks.remove(&task_id).unwrap();
+            let mut task = match self.tasks.remove(&task_id) {
+                Some(t) => t,
+                None => continue,
+            };
             
             if let Some((wait_id, dest_reg)) = task.waiting_on {
-                let wait_task = self.tasks.get(&wait_id).unwrap();
-                if let Some(res) = &wait_task.result {
-                    task.registers[dest_reg] = res.clone();
+                if wait_id == task_id {
+                    return Err(RuntimeError {
+                        message: "Task cannot await itself".to_string(),
+                        stack_trace: vec![],
+                    });
+                }
+                let wait_res = match self.tasks.get(&wait_id) {
+                    Some(wait_task) => wait_task.result.clone(),
+                    None => {
+                        return Err(RuntimeError {
+                            message: format!("Awaited task {} not found", wait_id),
+                            stack_trace: vec![],
+                        });
+                    }
+                };
+                if let Some(res) = wait_res {
+                    task.registers[dest_reg] = res;
                     task.waiting_on = None;
                 } else {
                     self.tasks.insert(task_id, task);
-                    continue; 
+                    self.ready_queue.push_back(task_id);
+                    continue;
                 }
             }
 
@@ -267,11 +292,74 @@ impl VM {
                         Opcode::Move(dest, src) => {
                             task.registers[base + dest] = task.registers[base + src].clone();
                         }
+                        Opcode::MakeClosure(dest, ref fn_name, cap_start, cap_count) => {
+                            let mut caps = Vec::with_capacity(cap_count);
+                            for j in 0..cap_count {
+                                caps.push(task.registers[base + cap_start + j].clone());
+                            }
+                            task.registers[base + dest] = Value::Closure(fn_name.clone(), std::sync::Arc::new(caps));
+                        }
+                        Opcode::LoadCapture(dest, env_reg, cap_idx) => {
+                            if let Value::Closure(_, caps) = &task.registers[base + env_reg] {
+                                task.registers[base + dest] = caps[cap_idx].clone();
+                            } else {
+                                return Err(RuntimeError {
+                                    message: "Invalid closure environment in LoadCapture".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                });
+                            }
+                        }
+                        Opcode::CallClosure(dest, closure_reg, arg_start, arg_count) => {
+                            let closure_val = task.registers[base + closure_reg].clone();
+                            let fn_name = if let Value::Closure(ref name, _) = closure_val {
+                                name.clone()
+                            } else {
+                                return Err(RuntimeError {
+                                    message: format!("Attempted to call non-closure value {:?}", closure_val),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                });
+                            };
+                            if let Some((func_chunk, _, _)) = self.functions.get(&fn_name) {
+                                if task.frames.len() >= 1024 {
+                                    return Err(RuntimeError {
+                                        message: "Maximum call stack depth exceeded".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                                let frame_stride = (frame.chunk.instructions.len() * 3).max(256);
+                                let new_base = base + frame_stride;
+                                let needed_regs = new_base + (func_chunk.instructions.len() * 3).max(512);
+                                if needed_regs >= task.registers.len() {
+                                    task.registers.resize(needed_regs + 512, Value::Null);
+                                }
+                                task.registers[new_base] = closure_val;
+                                for j in 0..arg_count {
+                                    task.registers[new_base + 1 + j] = task.registers[base + arg_start + j].clone();
+                                }
+                                task.frames.push(frame);
+                                frame = CallFrame {
+                                    function_name: fn_name,
+                                    chunk: func_chunk.clone(),
+                                    ip: 0,
+                                    base_register: new_base,
+                                    dest_register: base + dest,
+                                };
+                            } else {
+                                return Err(RuntimeError {
+                                    message: format!("Closure function '{}' not found", fn_name),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                });
+                            }
+                        }
                         Opcode::Neg(dest, src, _) => {
                             if let Value::Number(v) = &task.registers[base + src] {
                                 task.registers[base + dest] = Value::Number(-v);
                             } else if let Value::Int(v) = &task.registers[base + src] {
-                                task.registers[base + dest] = Value::Int(-v);
+                                let res = v.checked_neg().ok_or_else(|| RuntimeError {
+                                    message: "Integer overflow in negation".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                })?;
+                                task.registers[base + dest] = Value::Int(res);
                             } else {
                                 return Err(RuntimeError {
                                     message: "Invalid type for negation".to_string(),
@@ -279,11 +367,42 @@ impl VM {
                                 });
                             }
                         }
+                        Opcode::CastInt(dest, src, _) => {
+                            let val = match &task.registers[base + src] {
+                                Value::Int(v) => Value::Int(*v),
+                                Value::Number(v) => Value::Int(*v as i64),
+                                Value::Bool(b) => Value::Int(if *b { 1 } else { 0 }),
+                                other => {
+                                    return Err(RuntimeError {
+                                        message: format!("Cannot cast {:?} to Int", other),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                            };
+                            task.registers[base + dest] = val;
+                        }
+                        Opcode::CastNumber(dest, src) => {
+                            let val = match &task.registers[base + src] {
+                                Value::Number(v) => Value::Number(*v),
+                                Value::Int(v) => Value::Number(*v as f64),
+                                other => {
+                                    return Err(RuntimeError {
+                                        message: format!("Cannot cast {:?} to Number", other),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                            };
+                            task.registers[base + dest] = val;
+                        }
                         Opcode::Add(dest, left, right, _) => {
                             if let (Value::Number(l), Value::Number(r)) = (&task.registers[base + left], &task.registers[base + right]) {
                                 task.registers[base + dest] = Value::Number(l + r);
                             } else if let (Value::Int(l), Value::Int(r)) = (&task.registers[base + left], &task.registers[base + right]) {
-                                task.registers[base + dest] = Value::Int(l + r);
+                                let res = l.checked_add(*r).ok_or_else(|| RuntimeError {
+                                    message: "Integer overflow in addition".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                })?;
+                                task.registers[base + dest] = Value::Int(res);
                             } else if let (Value::String(l), Value::String(r)) = (&task.registers[base + left], &task.registers[base + right]) {
                                 task.registers[base + dest] = Value::String(format!("{}{}", l, r));
                             } else {
@@ -297,7 +416,11 @@ impl VM {
                             if let (Value::Number(l), Value::Number(r)) = (&task.registers[base + left], &task.registers[base + right]) {
                                 task.registers[base + dest] = Value::Number(l - r);
                             } else if let (Value::Int(l), Value::Int(r)) = (&task.registers[base + left], &task.registers[base + right]) {
-                                task.registers[base + dest] = Value::Int(l - r);
+                                let res = l.checked_sub(*r).ok_or_else(|| RuntimeError {
+                                    message: "Integer overflow in subtraction".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                })?;
+                                task.registers[base + dest] = Value::Int(res);
                             } else {
                                 return Err(RuntimeError {
                                     message: "Invalid types for subtraction".to_string(),
@@ -309,7 +432,11 @@ impl VM {
                             if let (Value::Number(l), Value::Number(r)) = (&task.registers[base + left], &task.registers[base + right]) {
                                 task.registers[base + dest] = Value::Number(l * r);
                             } else if let (Value::Int(l), Value::Int(r)) = (&task.registers[base + left], &task.registers[base + right]) {
-                                task.registers[base + dest] = Value::Int(l * r);
+                                let res = l.checked_mul(*r).ok_or_else(|| RuntimeError {
+                                    message: "Integer overflow in multiplication".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                })?;
+                                task.registers[base + dest] = Value::Int(res);
                             } else {
                                 return Err(RuntimeError {
                                     message: "Invalid types for multiplication".to_string(),
@@ -333,7 +460,11 @@ impl VM {
                                         stack_trace: self.generate_stack_trace(&task, &frame),
                                     });
                                 }
-                                task.registers[base + dest] = Value::Int(l / r);
+                                let res = l.checked_div(*r).ok_or_else(|| RuntimeError {
+                                    message: "Integer overflow in division".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                })?;
+                                task.registers[base + dest] = Value::Int(res);
                             } else {
                                 return Err(RuntimeError {
                                     message: "Invalid types for division".to_string(),
@@ -390,6 +521,11 @@ impl VM {
                                 if !b {
                                     frame.ip = offset;
                                 }
+                            } else {
+                                return Err(RuntimeError {
+                                    message: "JumpIfFalse expected a Bool condition".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                });
                             }
                         }
                         Opcode::Jump(offset) => {
@@ -419,9 +555,17 @@ impl VM {
                                     let new_task_id = self.spawn_task(name.clone(), func_chunk.clone(), &args);
                                     task.registers[base + dest] = Value::Future(new_task_id);
                                 } else {
-                                    let new_base = base + 256; // Simple fixed frame size
-                                    if new_base + 256 >= task.registers.len() {
-                                        task.registers.resize(new_base + 1024, Value::Null);
+                                    if task.frames.len() >= 1024 {
+                                        return Err(RuntimeError {
+                                            message: "Maximum call stack depth exceeded".to_string(),
+                                            stack_trace: self.generate_stack_trace(&task, &frame),
+                                        });
+                                    }
+                                    let frame_stride = (frame.chunk.instructions.len() * 3).max(256);
+                                    let new_base = base + frame_stride;
+                                    let needed_regs = new_base + (func_chunk.instructions.len() * 3).max(512);
+                                    if needed_regs >= task.registers.len() {
+                                        task.registers.resize(needed_regs + 512, Value::Null);
                                     }
                                     for j in 0..arg_count {
                                         task.registers[new_base + j] = task.registers[base + arg_start + j].clone();
@@ -486,6 +630,12 @@ impl VM {
                         }
                         Opcode::Dereference(dest, src_reg) => {
                             if let Value::Reference(ptr) = task.registers[base + src_reg] {
+                                if ptr >= task.registers.len() {
+                                    return Err(RuntimeError {
+                                        message: "Dangling reference out of bounds".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
                                 task.registers[base + dest] = task.registers[ptr].clone();
                             } else {
                                 return Err(RuntimeError {
@@ -526,13 +676,8 @@ impl VM {
                         Opcode::FieldAssign(obj_reg, field_idx, val_reg) => {
                             let val = task.registers[base + val_reg].clone();
                             let mut obj_ptr = base + obj_reg;
-                            loop {
-                                match &task.registers[obj_ptr] {
-                                    Value::Reference(inner) => {
-                                        obj_ptr = *inner;
-                                    }
-                                    _ => break,
-                                }
+                            while let Value::Reference(inner) = &task.registers[obj_ptr] {
+                                obj_ptr = *inner;
                             }
                             
                             if let Value::Struct(_, map) = &task.registers[obj_ptr] {
@@ -558,15 +703,14 @@ impl VM {
                             let obj_val = task.registers[base + obj_reg].clone();
                             let index_val = task.registers[base + index_reg].clone();
                             
-                            let idx = if let Value::Int(i) = index_val {
-                                i as usize
-                            } else if let Value::Number(f) = index_val {
-                                f as usize
-                            } else {
-                                return Err(RuntimeError {
-                                    message: "Array index must be an Int or Number".to_string(),
-                                    stack_trace: self.generate_stack_trace(&task, &frame),
-                                });
+                            let idx = match resolve_array_index(&index_val) {
+                                Ok(i) => i,
+                                Err(msg) => {
+                                    return Err(RuntimeError {
+                                        message: msg.to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
                             };
 
                             if let Value::Array(arr) = obj_val {
@@ -590,15 +734,14 @@ impl VM {
                             let val = task.registers[base + val_reg].clone();
                             let index_val = task.registers[base + index_reg].clone();
                             
-                            let idx = if let Value::Int(i) = index_val {
-                                i as usize
-                            } else if let Value::Number(f) = index_val {
-                                f as usize
-                            } else {
-                                return Err(RuntimeError {
-                                    message: "Array index must be an Int or Number".to_string(),
-                                    stack_trace: self.generate_stack_trace(&task, &frame),
-                                });
+                            let idx = match resolve_array_index(&index_val) {
+                                Ok(i) => i,
+                                Err(msg) => {
+                                    return Err(RuntimeError {
+                                        message: msg.to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
                             };
 
                             let obj_val = task.registers[base + obj_reg].clone();
@@ -657,7 +800,7 @@ impl VM {
                             let result_val = task.registers[base + src].clone();
                             if let Value::Enum(variant_idx, values) = result_val {
                                 if variant_idx == 0 { // Ok
-                                    task.registers[base + dest] = values[0].clone();
+                                    task.registers[base + dest] = values.first().cloned().unwrap_or(Value::Null);
                                 } else { // Err
                                     try_return_val = Some(Value::Enum(variant_idx, values));
                                     break;
@@ -710,5 +853,175 @@ impl VM {
         }
         
         Ok(())
+    }
+}
+
+fn resolve_array_index(val: &Value) -> Result<usize, &'static str> {
+    match val {
+        Value::Int(i) => {
+            if *i < 0 {
+                Err("Array index cannot be negative")
+            } else {
+                Ok(*i as usize)
+            }
+        }
+        Value::Number(f) => {
+            if !f.is_finite() || *f < 0.0 {
+                Err("Array index cannot be negative or non-finite")
+            } else {
+                Ok(*f as usize)
+            }
+        }
+        _ => Err("Array index must be an Int or Number"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_chunk(constants: Vec<ConstValue>, instructions: Vec<Opcode>) -> Chunk {
+        Chunk { constants, instructions }
+    }
+
+    #[test]
+    fn test_vm_chained_async_await_completes() {
+        let mut ir = ProgramIR::default();
+        // inner(): returns 42
+        ir.functions.insert(
+            "inner".to_string(),
+            (
+                make_chunk(
+                    vec![ConstValue::Int(42)],
+                    vec![Opcode::LoadConst(0, 0), Opcode::Return(0)],
+                ),
+                true,
+                0,
+            ),
+        );
+        // outer(): calls inner(), awaits it, returns result + 8
+        ir.functions.insert(
+            "outer".to_string(),
+            (
+                make_chunk(
+                    vec![ConstValue::Int(8)],
+                    vec![
+                        Opcode::AsyncCall(0, "inner".to_string(), 0, 0),
+                        Opcode::Await(1, 0),
+                        Opcode::LoadConst(2, 0),
+                        Opcode::Add(3, 1, 2, false),
+                        Opcode::Return(3),
+                    ],
+                ),
+                true,
+                0,
+            ),
+        );
+        // main: awaits outer(), checks result == 50 via assert
+        ir.main_chunk = make_chunk(
+            vec![ConstValue::Int(50)],
+            vec![
+                Opcode::AsyncCall(0, "outer".to_string(), 0, 0),
+                Opcode::Await(1, 0),
+                Opcode::LoadConst(2, 0),
+                Opcode::Eq(3, 1, 2, false),
+                Opcode::Call(4, "assert".to_string(), 3, 1),
+                Opcode::Return(4),
+            ],
+        );
+        let mut vm = VM::new();
+        vm.register_native_function(
+            "assert",
+            Box::new(|args| match args.first() {
+                Some(Value::Bool(true)) => Value::Null,
+                _ => Value::Error("assertion failed".to_string()),
+            }),
+        );
+        assert!(vm.run(&ir).is_ok());
+    }
+
+    #[test]
+    fn test_vm_checked_int_overflow_and_div_min_neg_one() {
+        let mut ir = ProgramIR {
+            main_chunk: make_chunk(
+                vec![ConstValue::Int(i64::MIN), ConstValue::Int(-1)],
+                vec![
+                    Opcode::LoadConst(0, 0),
+                    Opcode::LoadConst(1, 1),
+                    Opcode::Div(2, 0, 1, false),
+                ],
+            ),
+            ..Default::default()
+        };
+        let mut vm = VM::new();
+        let err = vm.run(&ir).unwrap_err();
+        assert!(err.message.contains("overflow"));
+
+        ir.main_chunk = make_chunk(
+            vec![ConstValue::Int(i64::MAX), ConstValue::Int(1)],
+            vec![
+                Opcode::LoadConst(0, 0),
+                Opcode::LoadConst(1, 1),
+                Opcode::Add(2, 0, 1, false),
+            ],
+        );
+        let err2 = vm.run(&ir).unwrap_err();
+        assert!(err2.message.contains("overflow"));
+    }
+
+    #[test]
+    fn test_vm_negative_array_index_rejected() {
+        let ir = ProgramIR {
+            main_chunk: make_chunk(
+                vec![ConstValue::Int(10), ConstValue::Int(-1)],
+                vec![
+                    Opcode::LoadConst(0, 0),
+                    Opcode::MakeArray(1, 0, 1),
+                    Opcode::LoadConst(2, 1),
+                    Opcode::ArrayIndex(3, 1, 2),
+                ],
+            ),
+            ..Default::default()
+        };
+        let mut vm = VM::new();
+        let err = vm.run(&ir).unwrap_err();
+        assert!(err.message.contains("negative"));
+    }
+
+    #[test]
+    fn test_vm_recursion_depth_limit() {
+        let mut ir = ProgramIR::default();
+        ir.functions.insert(
+            "rec".to_string(),
+            (
+                make_chunk(
+                    vec![],
+                    vec![Opcode::Call(0, "rec".to_string(), 0, 0), Opcode::Return(0)],
+                ),
+                false,
+                0,
+            ),
+        );
+        ir.main_chunk = make_chunk(vec![], vec![Opcode::Call(0, "rec".to_string(), 0, 0)]);
+        let mut vm = VM::new();
+        let err = vm.run(&ir).unwrap_err();
+        assert!(err.message.contains("Maximum call stack depth"));
+    }
+
+    #[test]
+    fn test_vm_try_unwrap_empty_payload_does_not_panic() {
+        let ir = ProgramIR {
+            main_chunk: make_chunk(
+                vec![],
+                vec![
+                    Opcode::MakeEnum(0, 0, 0, 0),
+                    Opcode::TryUnwrap(1, 0),
+                    Opcode::Return(1),
+                ],
+            ),
+            ..Default::default()
+        };
+        let mut vm = VM::new();
+        assert!(vm.run(&ir).is_ok());
     }
 }

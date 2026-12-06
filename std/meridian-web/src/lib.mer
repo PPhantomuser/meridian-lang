@@ -1,0 +1,51 @@
+// meridian-web: Ergonomic HTTP response builders & JSON API helpers.
+
+struct HttpResponse {
+    status: Int,
+    content_type: String,
+    body: String,
+}
+
+fn http_ok(body: String) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        content_type: "text/plain; charset=utf-8",
+        body: body,
+    }
+}
+
+fn http_json(body: String) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        content_type: "application/json",
+        body: body,
+    }
+}
+
+fn http_not_found() -> HttpResponse {
+    HttpResponse {
+        status: 404,
+        content_type: "text/plain; charset=utf-8",
+        body: "Not Found",
+    }
+}
+
+fn render_http_response(res: HttpResponse) -> String {
+    let status_line = if res.status == 200 {
+        "HTTP/1.1 200 OK\r\n"
+    } else {
+        "HTTP/1.1 404 Not Found\r\n"
+    };
+    status_line + "Content-Type: " + res.content_type + "\r\n\r\n" + res.body
+}
+
+#[test]
+fn test_meridian_web_responses() {
+    let ok = http_ok("hello");
+    let raw_ok = render_http_response(ok);
+    assert(string_contains(raw_ok, "200 OK"));
+    assert(string_contains(raw_ok, "hello"));
+
+    let nf = render_http_response(http_not_found());
+    assert(string_contains(nf, "404 Not Found"));
+}
