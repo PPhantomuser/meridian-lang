@@ -61,7 +61,7 @@
         },
         {
           "name": "keyword.declaration.meridian",
-          "match": "\\b(fn|let|mut|struct|enum|impl|trait|macro|extern|unsafe|import)\\b"
+          "match": "\\b(fn|let|mut|struct|enum|impl|trait|macro|extern|unsafe|import|as)\\b"
         },
         {
           "name": "constant.language.meridian",
@@ -73,7 +73,7 @@
         },
         {
           "name": "support.function.meridian",
-          "match": "\\b(print|assert|read_file|file_write|file_append|file_delete|file_exists|hashmap_new|hashmap_insert|hashmap_get|hashset_new|hashset_insert|hashset_contains|vecdeque_new|vecdeque_push_back|vecdeque_pop_front|json_parse|json_stringify|tcp_bind|tcp_accept|tcp_read|tcp_write|process_output|string_split|string_contains|string_substring)\\b"
+          "match": "\\b(print|assert|assert_eq|len|array_push|array_pop|read_file|file_write|file_append|file_delete|file_exists|read_dir|hashmap_new|hashmap_insert|hashmap_get|hashset_new|hashset_insert|hashset_contains|vecdeque_new|vecdeque_push_back|vecdeque_pop_front|json_parse|json_stringify|tcp_bind|tcp_accept|tcp_read|tcp_write|http_get|http_post|sha256|hmac_sha256|uuid_v4|sqlite_open|sqlite_exec|sqlite_query|dlopen|dlsym|dlcall|spawn_thread|thread_join|channel_new|send|recv|py_eval|py_call|regex_match|regex_find|regex_replace|time_now_ms|sleep_ms|time_format_iso|time_parse_iso|time_add_days|time_diff_ms|env_var|env_args|math_sqrt|math_pow|math_floor|math_ceil|process_output|string_split|string_contains|string_substring|string_trim|string_replace)\\b"
         }
       ]
     },
@@ -105,13 +105,36 @@
       ]
     },
     "strings": {
-      "name": "string.quoted.double.meridian",
-      "begin": "\"",
-      "end": "\"",
       "patterns": [
         {
-          "name": "constant.character.escape.meridian",
-          "match": "\\\\."
+          "name": "string.interpolated.meridian",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.meridian",
+              "match": "\\\\."
+            },
+            {
+              "name": "meta.embedded.expression.meridian",
+              "begin": "\\{",
+              "end": "\\}",
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.meridian",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.meridian",
+              "match": "\\\\."
+            }
+          ]
         }
       ]
     },

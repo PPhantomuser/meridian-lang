@@ -1,0 +1,23 @@
+// meridian-regex: Regular expression helpers.
+
+fn is_match(pattern: String, text: String) -> Bool {
+    regex_match(pattern, text)
+}
+
+fn find(pattern: String, text: String) -> Option<String> {
+    regex_find(pattern, text)
+}
+
+fn replace_all(pattern: String, text: String, replacement: String) -> String {
+    regex_replace(pattern, text, replacement)
+}
+
+#[test]
+fn test_meridian_regex() {
+    assert(is_match("^[a-z]+-\\d{3}$", "meridian-031"));
+    match find("\\d+", "port=8080") {
+        Option::Some(v) => { assert_eq(v, "8080"); }
+        Option::None => { assert(false); }
+    }
+    assert_eq(replace_all("\\s+", "a  b\tc", "-"), "a-b-c");
+}

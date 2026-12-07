@@ -1,0 +1,6 @@
+[package]
+name = "meridian-time"
+version = "0.3.1"
+edition = "2024"
+description = "ISO-8601 date/time formatting, parsing, timezone offsets, and durations for Meridian."
+license = "MIT"

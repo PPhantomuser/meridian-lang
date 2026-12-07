@@ -235,3 +235,306 @@ fn main() {
     assert_eq!(vm_out, aot_out, "VM vs AOT stdout mismatch");
     assert_eq!(vm_out, "std-aot-ok\n");
 }
+
+#[test]
+fn test_phase10_tuples_fstrings_map_filter_async_aot_parity() {
+    let src = r#"
+async fn compute(n: Int) -> Future<Int> {
+    n * 2
+}
+
+fn main() {
+    let pair = (10, "meridian");
+    print(pair.0);
+    print(pair.1);
+    let (num, label) = pair;
+    let msg = f"{label}:{num + 5}:{true}";
+    print(msg);
+
+    let nums = [1, 2, 3, 4];
+    let doubled = nums.map(|x: Int| -> Int { x * 2 });
+    let big = doubled.filter(|x: Int| -> Bool { x >= 6 });
+    print(big.len());
+    print(big[0]);
+    print(big[1]);
+
+    let fut = spawn compute(21);
+    let ans = fut.await;
+    print(ans);
+}
+"#;
+    let tmp_dir = std::env::temp_dir();
+    let mer_path = tmp_dir.join("phase10_parity_test.mer");
+    let exe_path = mer_path.with_extension("");
+    fs::write(&mer_path, src).expect("Failed to write temp .mer file");
+
+    let (vm_ok, vm_out, vm_err) = run_meridian_vm(&mer_path);
+    let (aot_ok, aot_out, aot_err) = run_meridian_aot(&mer_path);
+
+    let _ = fs::remove_file(&mer_path);
+    let _ = fs::remove_file(&exe_path);
+
+    assert!(vm_ok, "VM failed:\n{}", vm_err);
+    assert!(aot_ok, "AOT failed:\n{}", aot_err);
+    assert_eq!(vm_out, aot_out, "VM vs AOT stdout mismatch");
+    assert_eq!(vm_out, "10\nmeridian\nmeridian:15:true\n2\n6\n8\n42\n");
+}
+
+#[test]
+fn test_phase11_crypto_sqlite_ffi_vm_aot_parity() {
+    let src = r#"
+fn run_phase11() -> Result<Int, String> {
+    let digest = sha256("abc");
+    print(digest);
+    let mac = hmac_sha256("key", "The quick brown fox jumps over the lazy dog");
+    print(mac);
+    let id = uuid_v4();
+    print(len(id));
+
+    let db = unsafe { sqlite_open(":memory:")? };
+    let _ = unsafe { sqlite_exec(db, "CREATE TABLE items (id INTEGER, name TEXT); INSERT INTO items VALUES (1, 'meridian');")? };
+    let rows = unsafe { sqlite_query(db, "SELECT id, name FROM items;")? };
+    print(rows);
+
+    let lib = unsafe { dlopen("/usr/lib/libSystem.B.dylib")? };
+    match unsafe { dlsym(lib, "strlen", "str->i64") } {
+        Option::Some(f) => {
+            let q: VecDeque = vecdeque_new();
+            vecdeque_push_back(q, "meridian");
+            let slen: Int = unsafe { dlcall(f, q)? };
+            print(slen);
+        }
+        Option::None => { assert(false); }
+    }
+    return Result::Ok(0);
+}
+
+fn main() {
+    match run_phase11() {
+        Result::Ok(_) => {}
+        Result::Err(e) => {
+            print(e);
+            assert(false);
+        }
+    }
+}
+"#;
+    let tmp_dir = std::env::temp_dir();
+    let mer_path = tmp_dir.join("phase11_parity_test.mer");
+    let exe_path = mer_path.with_extension("");
+    fs::write(&mer_path, src).expect("Failed to write temp .mer file");
+
+    let vm_out_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "run", "--allow-all", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to run VM");
+    assert!(vm_out_cmd.status.success(), "VM failed:\n{}", String::from_utf8_lossy(&vm_out_cmd.stderr));
+    let vm_out = String::from_utf8_lossy(&vm_out_cmd.stdout).to_string();
+
+    let build_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "build", "--allow-all", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to build AOT");
+    assert!(build_cmd.status.success(), "AOT build failed:\n{}", String::from_utf8_lossy(&build_cmd.stderr));
+    let aot_run = Command::new(&exe_path).output().expect("Failed to run AOT exe");
+    assert!(aot_run.status.success(), "AOT exe failed:\n{}", String::from_utf8_lossy(&aot_run.stderr));
+    let aot_out = String::from_utf8_lossy(&aot_run.stdout).to_string();
+
+    let _ = fs::remove_file(&mer_path);
+    let _ = fs::remove_file(&exe_path);
+
+    assert_eq!(vm_out, aot_out, "VM vs AOT stdout mismatch");
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nf7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8\n36\n[{\"id\":\"1\",\"name\":\"meridian\"}]\n8\n";
+    assert_eq!(vm_out, expected);
+}
+
+#[test]
+fn test_phase13_threads_and_channels_vm_aot_parity() {
+    let src = r#"
+fn main() {
+    let ch = channel_new();
+    let t = spawn_thread(|| -> Int {
+        send(ch, 21);
+        return 21;
+    });
+    let msg = recv(ch);
+    let joined = thread_join(t);
+    print(msg + joined);
+}
+"#;
+    let tmp_dir = std::env::temp_dir();
+    let mer_path = tmp_dir.join("phase13_parity_test.mer");
+    let exe_path = mer_path.with_extension("");
+    fs::write(&mer_path, src).expect("Failed to write temp .mer file");
+
+    let vm_out_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "run", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to run VM");
+    assert!(vm_out_cmd.status.success(), "VM failed:\n{}", String::from_utf8_lossy(&vm_out_cmd.stderr));
+    let vm_out = String::from_utf8_lossy(&vm_out_cmd.stdout).to_string();
+
+    let build_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "build", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to build AOT");
+    assert!(build_cmd.status.success(), "AOT build failed:\n{}", String::from_utf8_lossy(&build_cmd.stderr));
+    let aot_run = Command::new(&exe_path).output().expect("Failed to run AOT exe");
+    assert!(aot_run.status.success(), "AOT exe failed:\n{}", String::from_utf8_lossy(&aot_run.stderr));
+    let aot_out = String::from_utf8_lossy(&aot_run.stdout).to_string();
+
+    let _ = fs::remove_file(&mer_path);
+    let _ = fs::remove_file(&exe_path);
+
+    assert_eq!(vm_out, aot_out, "VM vs AOT stdout mismatch");
+    assert_eq!(vm_out, "42\n");
+}
+
+#[test]
+fn test_phase14_py_regex_time_vm_aot_parity() {
+    let src = r#"
+fn run_phase14() -> Result<Int, String> {
+    let ok = regex_match("^[a-z]+-\\d{3}$", "meridian-031");
+    print(ok);
+    match regex_find("\\d+", "port=8080") {
+        Option::Some(v) => { print(v); }
+        Option::None => { assert(false); }
+    }
+    print(regex_replace("\\s+", "a   b\tc", "-"));
+
+    let ms = time_parse_iso("2026-12-07T16:00:00+05:30")?;
+    print(time_format_iso(ms, 0));
+    print(time_format_iso(time_add_days(ms, 1), 330));
+
+    let py_sum = unsafe { py_eval("20 + 22")? };
+    print(py_sum);
+    let py_json = unsafe { py_call("json", "dumps", "meridian")? };
+    print(py_json);
+    return Result::Ok(0);
+}
+
+fn main() {
+    match run_phase14() {
+        Result::Ok(_) => {}
+        Result::Err(e) => {
+            print(e);
+            assert(false);
+        }
+    }
+}
+"#;
+    let tmp_dir = std::env::temp_dir();
+    let mer_path = tmp_dir.join("phase14_parity_test.mer");
+    let exe_path = mer_path.with_extension("");
+    fs::write(&mer_path, src).expect("Failed to write temp .mer file");
+
+    let vm_out_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "run", "--allow-ffi", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to run VM");
+    assert!(vm_out_cmd.status.success(), "VM failed:\n{}", String::from_utf8_lossy(&vm_out_cmd.stderr));
+    let vm_out = String::from_utf8_lossy(&vm_out_cmd.stdout).to_string();
+
+    let build_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "build", "--allow-ffi", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to build AOT");
+    assert!(build_cmd.status.success(), "AOT build failed:\n{}", String::from_utf8_lossy(&build_cmd.stderr));
+    let aot_run = Command::new(&exe_path).output().expect("Failed to run AOT exe");
+    assert!(aot_run.status.success(), "AOT exe failed:\n{}", String::from_utf8_lossy(&aot_run.stderr));
+    let aot_out = String::from_utf8_lossy(&aot_run.stdout).to_string();
+
+    let _ = fs::remove_file(&mer_path);
+    let _ = fs::remove_file(&exe_path);
+
+    assert_eq!(vm_out, aot_out, "VM vs AOT stdout mismatch");
+    assert_eq!(
+        vm_out,
+        "true\n8080\na-b-c\n2026-12-07T10:30:00Z\n2026-12-08T16:00:00+05:30\n42\n\"meridian\"\n"
+    );
+}
+
+#[test]
+fn test_phase15_wasm32_target_and_node_execution() {
+    let src = r#"
+fn fib(n: Int) -> Int {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    let mut sum: Int = 0;
+    let mut i: Int = 1;
+    while i <= 5 {
+        sum = sum + i;
+        i = i + 1;
+    }
+    print(sum);
+    print(fib(10));
+    print("wasm-ok");
+}
+"#;
+    let tmp_dir = std::env::temp_dir();
+    let mer_path = tmp_dir.join("phase15_wasm_test.mer");
+    let wasm_path = mer_path.with_extension("wasm");
+    fs::write(&mer_path, src).expect("Failed to write temp .mer file");
+
+    let vm_out_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "run", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to run VM");
+    assert!(vm_out_cmd.status.success(), "VM failed:\n{}", String::from_utf8_lossy(&vm_out_cmd.stderr));
+    let vm_out = String::from_utf8_lossy(&vm_out_cmd.stdout).to_string();
+
+    let build_cmd = Command::new("cargo")
+        .args(["run", "-q", "--bin", "meridian", "--", "build", "--target", "wasm32", mer_path.to_str().unwrap()])
+        .current_dir(get_project_root())
+        .output()
+        .expect("Failed to build wasm32");
+    assert!(build_cmd.status.success(), "WASM build failed:\n{}", String::from_utf8_lossy(&build_cmd.stderr));
+    assert!(wasm_path.exists(), "Expected .wasm file to be generated");
+
+    let js_runner = r#"
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[1]);
+let mem;
+const readStr = (ptr) => {
+  const view = new Uint8Array(mem.buffer);
+  let end = ptr;
+  while (view[end] !== 0) end++;
+  return Buffer.from(view.slice(ptr, end)).toString('utf8');
+};
+WebAssembly.instantiate(bytes, {
+  env: {
+    print_i64: (v) => console.log(v.toString()),
+    print_f64: (v) => console.log(v),
+    print_str: (p) => console.log(readStr(p)),
+    print_bool: (v) => console.log(v !== 0n),
+  }
+}).then(({ instance }) => {
+  mem = instance.exports.memory;
+  instance.exports.meridian_main();
+});
+"#;
+    let node_cmd = Command::new("node")
+        .args(["-e", js_runner, wasm_path.to_str().unwrap()])
+        .output()
+        .expect("Failed to execute node");
+    assert!(node_cmd.status.success(), "Node wasm execution failed:\n{}", String::from_utf8_lossy(&node_cmd.stderr));
+    let wasm_out = String::from_utf8_lossy(&node_cmd.stdout).to_string();
+
+    let _ = fs::remove_file(&mer_path);
+    let _ = fs::remove_file(&wasm_path);
+
+    assert_eq!(vm_out, wasm_out, "VM vs WASM stdout mismatch");
+    assert_eq!(vm_out, "15\n55\nwasm-ok\n");
+}

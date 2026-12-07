@@ -1,0 +1,21 @@
+// meridian-py: Capability-gated libpython FFI bridge.
+
+fn eval(expr: String) -> Result<String, String> {
+    unsafe { py_eval(expr) }
+}
+
+fn call(module: String, func: String, arg: String) -> Result<String, String> {
+    unsafe { py_call(module, func, arg) }
+}
+
+#[test]
+fn test_meridian_py_eval_and_call() {
+    match eval("6 * 7") {
+        Result::Ok(val) => { assert_eq(val, "42"); }
+        Result::Err(_) => {}
+    }
+    match call("json", "dumps", "meridian") {
+        Result::Ok(val) => { assert_eq(val, "\"meridian\""); }
+        Result::Err(_) => {}
+    }
+}

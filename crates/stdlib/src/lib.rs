@@ -582,7 +582,49 @@ pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
                                         return Value::Error("dlcall arguments do not match signature".to_string());
                                     }
                                 }
-                                "string->string" => {
+                                "f64->f64" => {
+                                    if deque.len() != 1 { return Value::Error("dlcall signature f64->f64 requires 1 argument".to_string()); }
+                                    if let Value::Number(a) = &deque[0] {
+                                        let c_fn: unsafe extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(func.ptr) };
+                                        let res = unsafe { c_fn(*a) };
+                                        return Value::Enum(0, vec![Value::Number(res)]);
+                                    } else {
+                                        return Value::Error("dlcall arguments do not match signature".to_string());
+                                    }
+                                }
+                                "->i64" => {
+                                    let c_fn: unsafe extern "C" fn() -> i64 = unsafe { std::mem::transmute(func.ptr) };
+                                    return Value::Enum(0, vec![Value::Int(unsafe { c_fn() })]);
+                                }
+                                "i64->i64" => {
+                                    if deque.len() != 1 { return Value::Error("dlcall signature i64->i64 requires 1 argument".to_string()); }
+                                    if let Value::Int(a) = &deque[0] {
+                                        let c_fn: unsafe extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(func.ptr) };
+                                        return Value::Enum(0, vec![Value::Int(unsafe { c_fn(*a) })]);
+                                    } else {
+                                        return Value::Error("dlcall arguments do not match signature".to_string());
+                                    }
+                                }
+                                "i64,i64->i64" => {
+                                    if deque.len() != 2 { return Value::Error("dlcall signature i64,i64->i64 requires 2 arguments".to_string()); }
+                                    if let (Value::Int(a), Value::Int(b)) = (&deque[0], &deque[1]) {
+                                        let c_fn: unsafe extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(func.ptr) };
+                                        return Value::Enum(0, vec![Value::Int(unsafe { c_fn(*a, *b) })]);
+                                    } else {
+                                        return Value::Error("dlcall arguments do not match signature".to_string());
+                                    }
+                                }
+                                "str->i64" => {
+                                    if deque.len() != 1 { return Value::Error("dlcall signature str->i64 requires 1 argument".to_string()); }
+                                    if let Value::String(s) = &deque[0] {
+                                        let c_str = std::ffi::CString::new(s.as_str()).unwrap();
+                                        let c_fn: unsafe extern "C" fn(*const std::ffi::c_char) -> i64 = unsafe { std::mem::transmute(func.ptr) };
+                                        return Value::Enum(0, vec![Value::Int(unsafe { c_fn(c_str.as_ptr()) })]);
+                                    } else {
+                                        return Value::Error("dlcall arguments do not match signature".to_string());
+                                    }
+                                }
+                                "str->str" | "string->string" => {
                                     if deque.len() != 1 { return Value::Error("dlcall signature string->string requires 1 argument".to_string()); }
                                     if let Value::String(s) = &deque[0] {
                                         let c_str = std::ffi::CString::new(s.as_str()).unwrap();
@@ -732,6 +774,242 @@ pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
             } else {
                 Value::Error("string_ne expects 2 Strings".to_string())
             }
+        }),
+    );
+    vm.register_native_function(
+        "int_to_string",
+        Box::new(|args: &[Value]| match args.first() {
+            Some(Value::Int(n)) => Value::String(n.to_string()),
+            _ => Value::Error("int_to_string expects an Int".to_string()),
+        }),
+    );
+    vm.register_native_function(
+        "number_to_string",
+        Box::new(|args: &[Value]| match args.first() {
+            Some(Value::Number(n)) => Value::String(n.to_string()),
+            _ => Value::Error("number_to_string expects a Number".to_string()),
+        }),
+    );
+    vm.register_native_function(
+        "bool_to_string",
+        Box::new(|args: &[Value]| match args.first() {
+            Some(Value::Bool(b)) => Value::String(b.to_string()),
+            _ => Value::Error("bool_to_string expects a Bool".to_string()),
+        }),
+    );
+    vm.register_native_function(
+        "string_to_string",
+        Box::new(|args: &[Value]| match args.first() {
+            Some(Value::String(s)) => Value::String(s.clone()),
+            _ => Value::Error("string_to_string expects a String".to_string()),
+        }),
+    );
+
+    vm.register_native_function(
+        "sha256",
+        Box::new(|args: &[Value]| match args.first() {
+            Some(Value::String(s)) => Value::String(meridian_runtime::crypto::sha256_hex(s.as_bytes())),
+            _ => Value::Error("sha256 expects a String".to_string()),
+        }),
+    );
+    vm.register_native_function(
+        "hmac_sha256",
+        Box::new(|args: &[Value]| match (args.first(), args.get(1)) {
+            (Some(Value::String(k)), Some(Value::String(d))) => {
+                Value::String(meridian_runtime::crypto::hmac_sha256_hex(k.as_bytes(), d.as_bytes()))
+            }
+            _ => Value::Error("hmac_sha256 expects 2 Strings (key, data)".to_string()),
+        }),
+    );
+    vm.register_native_function(
+        "uuid_v4",
+        Box::new(|_| Value::String(meridian_runtime::crypto::uuid_v4_string())),
+    );
+    vm.register_native_function(
+        "http_get",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'http_get' requires --allow-net".to_string());
+            }
+            match args.first() {
+                Some(Value::String(url)) => match meridian_runtime::net_db::http_request("GET", url, None) {
+                    Ok(body) => Value::Enum(0, vec![Value::String(body)]),
+                    Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                },
+                _ => Value::Error("http_get expects a String URL".to_string()),
+            }
+        }),
+    );
+    vm.register_native_function(
+        "http_post",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'http_post' requires --allow-net".to_string());
+            }
+            match (args.first(), args.get(1), args.get(2)) {
+                (Some(Value::String(url)), Some(Value::String(body)), Some(Value::String(ct))) => {
+                    match meridian_runtime::net_db::http_request("POST", url, Some((body, ct))) {
+                        Ok(resp) => Value::Enum(0, vec![Value::String(resp)]),
+                        Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                    }
+                }
+                _ => Value::Error("http_post expects (url, body, content_type)".to_string()),
+            }
+        }),
+    );
+    vm.register_native_function(
+        "sqlite_open",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'sqlite_open' requires --allow-fs".to_string());
+            }
+            match args.first() {
+                Some(Value::String(path)) => match meridian_runtime::net_db::sqlite_open(path) {
+                    Ok(h) => Value::Enum(0, vec![Value::Int(h)]),
+                    Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                },
+                _ => Value::Error("sqlite_open expects a String path".to_string()),
+            }
+        }),
+    );
+    vm.register_native_function(
+        "sqlite_exec",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'sqlite_exec' requires --allow-fs".to_string());
+            }
+            match (args.first(), args.get(1)) {
+                (Some(Value::Int(db)), Some(Value::String(sql))) => {
+                    match meridian_runtime::net_db::sqlite_exec(*db, sql) {
+                        Ok(n) => Value::Enum(0, vec![Value::Int(n)]),
+                        Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                    }
+                }
+                _ => Value::Error("sqlite_exec expects (Int, String)".to_string()),
+            }
+        }),
+    );
+    vm.register_native_function(
+        "sqlite_query",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_fs {
+                return Value::Error("PermissionDenied: 'sqlite_query' requires --allow-fs".to_string());
+            }
+            match (args.first(), args.get(1)) {
+                (Some(Value::Int(db)), Some(Value::String(sql))) => {
+                    match meridian_runtime::net_db::sqlite_query(*db, sql) {
+                        Ok(rows) => Value::Enum(0, vec![Value::String(rows)]),
+                        Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                    }
+                }
+                _ => Value::Error("sqlite_query expects (Int, String)".to_string()),
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "py_eval",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_ffi {
+                return Value::Error("PermissionDenied: 'py_eval' requires --allow-ffi".to_string());
+            }
+            match args.first() {
+                Some(Value::String(expr)) => match meridian_runtime::py_bridge::py_eval(expr) {
+                    Ok(res) => Value::Enum(0, vec![Value::String(res)]),
+                    Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                },
+                _ => Value::Error("py_eval expects (String)".to_string()),
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "py_call",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_ffi {
+                return Value::Error("PermissionDenied: 'py_call' requires --allow-ffi".to_string());
+            }
+            match (args.first(), args.get(1), args.get(2)) {
+                (Some(Value::String(m)), Some(Value::String(f)), Some(Value::String(a))) => {
+                    match meridian_runtime::py_bridge::py_call(m, f, a) {
+                        Ok(res) => Value::Enum(0, vec![Value::String(res)]),
+                        Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                    }
+                }
+                _ => Value::Error("py_call expects (String, String, String)".to_string()),
+            }
+        }),
+    );
+
+    vm.register_native_function(
+        "regex_match",
+        Box::new(|args: &[Value]| match (args.first(), args.get(1)) {
+            (Some(Value::String(p)), Some(Value::String(t))) => {
+                Value::Bool(meridian_runtime::regex_lite::regex_match(p, t))
+            }
+            _ => Value::Error("regex_match expects (String, String)".to_string()),
+        }),
+    );
+
+    vm.register_native_function(
+        "regex_find",
+        Box::new(|args: &[Value]| match (args.first(), args.get(1)) {
+            (Some(Value::String(p)), Some(Value::String(t))) => {
+                match meridian_runtime::regex_lite::regex_find(p, t) {
+                    Some(m) => Value::Enum(0, vec![Value::String(m)]),
+                    None => Value::Enum(1, vec![]),
+                }
+            }
+            _ => Value::Error("regex_find expects (String, String)".to_string()),
+        }),
+    );
+
+    vm.register_native_function(
+        "regex_replace",
+        Box::new(|args: &[Value]| match (args.first(), args.get(1), args.get(2)) {
+            (Some(Value::String(p)), Some(Value::String(t)), Some(Value::String(r))) => {
+                Value::String(meridian_runtime::regex_lite::regex_replace(p, t, r))
+            }
+            _ => Value::Error("regex_replace expects (String, String, String)".to_string()),
+        }),
+    );
+
+    vm.register_native_function(
+        "time_format_iso",
+        Box::new(|args: &[Value]| match (args.first(), args.get(1)) {
+            (Some(Value::Int(ms)), Some(Value::Int(off))) => {
+                Value::String(meridian_runtime::time_ext::time_format_iso(*ms, *off))
+            }
+            _ => Value::Error("time_format_iso expects (Int, Int)".to_string()),
+        }),
+    );
+
+    vm.register_native_function(
+        "time_parse_iso",
+        Box::new(|args: &[Value]| match args.first() {
+            Some(Value::String(iso)) => match meridian_runtime::time_ext::time_parse_iso(iso) {
+                Ok(ms) => Value::Enum(0, vec![Value::Int(ms)]),
+                Err(e) => Value::Enum(1, vec![Value::String(e)]),
+            },
+            _ => Value::Error("time_parse_iso expects (String)".to_string()),
+        }),
+    );
+
+    vm.register_native_function(
+        "time_add_days",
+        Box::new(|args: &[Value]| match (args.first(), args.get(1)) {
+            (Some(Value::Int(ms)), Some(Value::Int(days))) => {
+                Value::Int(ms.saturating_add(days.saturating_mul(86_400_000)))
+            }
+            _ => Value::Error("time_add_days expects (Int, Int)".to_string()),
+        }),
+    );
+
+    vm.register_native_function(
+        "time_diff_ms",
+        Box::new(|args: &[Value]| match (args.first(), args.get(1)) {
+            (Some(Value::Int(a)), Some(Value::Int(b))) => Value::Int(a.saturating_sub(*b)),
+            _ => Value::Error("time_diff_ms expects (Int, Int)".to_string()),
         }),
     );
 
@@ -990,7 +1268,7 @@ mod tests {
             }
             instructions.push(Opcode::Call(arg_count, fn_name.to_string(), 0, arg_count));
             let ir = ProgramIR {
-                main_chunk: Chunk { constants: args, instructions },
+                main_chunk: Chunk { constants: args, instructions, ..Default::default() },
                 ..Default::default()
             };
             let err = vm.run(&ir).unwrap_err();
@@ -1026,6 +1304,7 @@ mod tests {
                     Opcode::LoadConst(10, 4),
                     Opcode::Call(11, "assert_eq".to_string(), 9, 2),
                 ],
+                ..Default::default()
             },
             ..Default::default()
         };

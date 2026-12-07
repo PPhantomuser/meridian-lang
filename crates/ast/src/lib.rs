@@ -19,6 +19,7 @@ pub enum Type {
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
     Array(Box<Type>),
+    Tuple(Vec<Type>),
     Function(Vec<Type>, Box<Type>),
     Unknown,
     Error,
@@ -36,6 +37,7 @@ pub fn type_to_string(ty: &Type) -> String {
         Type::Option(inner) => format!("Option_{}", type_to_string(inner)),
         Type::Result(ok, err) => format!("Result_{}_{}", type_to_string(ok), type_to_string(err)),
         Type::Array(inner) => format!("Array_{}", type_to_string(inner)),
+        Type::Tuple(elems) => format!("Tuple_{}", elems.iter().map(type_to_string).collect::<Vec<_>>().join("_")),
         Type::Generic(name, args) => format!("{}_{}", name, args.iter().map(type_to_string).collect::<Vec<_>>().join("_")),
         Type::Reference(inner, is_mut) => {
             if *is_mut {
@@ -79,6 +81,7 @@ impl Type {
             Type::Option(inner) => Type::Option(Box::new(inner.substitute_types(args))),
             Type::Result(ok, err) => Type::Result(Box::new(ok.substitute_types(args)), Box::new(err.substitute_types(args))),
             Type::Array(inner) => Type::Array(Box::new(inner.substitute_types(args))),
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| e.substitute_types(args)).collect()),
             Type::Generic(name, type_args) => {
                 let new_args: Vec<Type> = type_args.iter().map(|a| a.substitute_types(args)).collect();
                 Type::Generic(name.clone(), new_args)
@@ -117,6 +120,12 @@ pub enum Stmt {
     Let {
         name: String,
         mutable: bool,
+        type_annotation: Option<Type>,
+        initializer: Expr,
+        span: Span,
+    },
+    LetTuple {
+        names: Vec<String>,
         type_annotation: Option<Type>,
         initializer: Expr,
         span: Span,
@@ -183,6 +192,30 @@ pub enum Stmt {
         methods: Vec<Stmt>, // Stmt::Function
         span: Span,
     },
+}
+
+impl Stmt {
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::Import(_, span)
+            | Stmt::Let { span, .. }
+            | Stmt::LetTuple { span, .. }
+            | Stmt::Print(_, span)
+            | Stmt::Function { span, .. }
+            | Stmt::While { span, .. }
+            | Stmt::For { span, .. }
+            | Stmt::Break(span)
+            | Stmt::Continue(span)
+            | Stmt::Return(_, span)
+            | Stmt::MacroDef { span, .. }
+            | Stmt::ExternBlock { span, .. }
+            | Stmt::StructDef { span, .. }
+            | Stmt::EnumDef { span, .. }
+            | Stmt::TraitDef { span, .. }
+            | Stmt::Impl { span, .. } => *span,
+            Stmt::Expr(expr) => expr.span(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -282,6 +315,15 @@ pub enum Expr {
         elements: Vec<Expr>,
         span: Span,
     },
+    TupleInit {
+        elements: Vec<Expr>,
+        span: Span,
+    },
+    TupleIndex {
+        object: Box<Expr>,
+        index: usize,
+        span: Span,
+    },
     Match {
         value: Box<Expr>,
         arms: Vec<(Pattern, Expr)>,
@@ -368,6 +410,8 @@ impl Expr {
             Expr::FieldAssign { span, .. } => *span,
             Expr::StructInit { span, .. } => *span,
             Expr::ArrayInit { span, .. } => *span,
+            Expr::TupleInit { span, .. } => *span,
+            Expr::TupleIndex { span, .. } => *span,
             Expr::Match { span, .. } => *span,
             Expr::EnumInit { span, .. } => *span,
             Expr::Block(_, span) => *span,
@@ -504,6 +548,15 @@ impl Expr {
                 target_type: target_type.clone(),
                 span: *span,
             },
+            Expr::TupleInit { elements, span } => Expr::TupleInit {
+                elements: elements.iter().map(|e| e.substitute(args)).collect(),
+                span: *span,
+            },
+            Expr::TupleIndex { object, index, span } => Expr::TupleIndex {
+                object: Box::new(object.substitute(args)),
+                index: *index,
+                span: *span,
+            },
             Expr::Closure { params, return_type, body, span } => Expr::Closure {
                 params: params.clone(),
                 return_type: return_type.clone(),
@@ -525,6 +578,12 @@ impl Stmt {
             Stmt::Let { name, mutable, type_annotation, initializer, span } => Stmt::Let {
                 name: name.clone(),
                 mutable: *mutable,
+                type_annotation: type_annotation.clone(),
+                initializer: initializer.substitute(args),
+                span: *span,
+            },
+            Stmt::LetTuple { names, type_annotation, initializer, span } => Stmt::LetTuple {
+                names: names.clone(),
                 type_annotation: type_annotation.clone(),
                 initializer: initializer.substitute(args),
                 span: *span,
@@ -745,6 +804,15 @@ impl Expr {
                 target_type: target_type.substitute_types(type_bindings),
                 span: span.with_id(id),
             },
+            Expr::TupleInit { elements, span } => Expr::TupleInit {
+                elements: elements.iter().map(|e| e.monomorphize(type_bindings, id)).collect(),
+                span: span.with_id(id),
+            },
+            Expr::TupleIndex { object, index, span } => Expr::TupleIndex {
+                object: Box::new(object.monomorphize(type_bindings, id)),
+                index: *index,
+                span: span.with_id(id),
+            },
             Expr::Closure { params, return_type, body, span } => Expr::Closure {
                 params: params
                     .iter()
@@ -796,6 +864,12 @@ impl Stmt {
             Stmt::Let { name, mutable, type_annotation, initializer, span } => Stmt::Let {
                 name: name.clone(),
                 mutable: *mutable,
+                type_annotation: type_annotation.as_ref().map(|t| t.substitute_types(type_bindings)),
+                initializer: initializer.monomorphize(type_bindings, id),
+                span: span.with_id(id),
+            },
+            Stmt::LetTuple { names, type_annotation, initializer, span } => Stmt::LetTuple {
+                names: names.clone(),
                 type_annotation: type_annotation.as_ref().map(|t| t.substitute_types(type_bindings)),
                 initializer: initializer.monomorphize(type_bindings, id),
                 span: span.with_id(id),

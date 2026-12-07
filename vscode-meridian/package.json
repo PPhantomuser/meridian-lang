@@ -1,14 +1,21 @@
 {
   "name": "meridian-lang",
   "displayName": "Meridian Language",
-  "description": "Official VSCode extension for the Meridian programming language.",
-  "version": "0.2.0",
-  "publisher": "meridian-lang",
+  "description": "Official VS Code & Open VSX extension for the Meridian programming language (.mer) with syntax highlighting, snippets, LSP, and DAP support.",
+  "version": "0.2.1",
+  "publisher": "RAJATBHURE",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PPhantomuser/meridian-lang"
+  },
   "engines": {
     "vscode": "^1.75.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Snippets",
+    "Debuggers"
   ],
   "icon": "icon.png",
   "contributes": {
@@ -16,7 +23,7 @@
       {
         "id": "meridian",
         "aliases": ["Meridian", "meridian"],
-        "extensions": [".mer", ".merid", ".mr"],
+        "extensions": [".mer", ".mr"],
         "configuration": "./language-configuration.json",
         "icon": {
           "light": "./icon.svg",
@@ -29,6 +36,36 @@
         "language": "meridian",
         "scopeName": "source.meridian",
         "path": "./syntaxes/meridian.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "meridian",
+        "path": "./snippets/meridian.json"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "meridian",
+        "label": "Meridian Debug (DAP)",
+        "languages": ["meridian"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["program"],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the .mer entry file to debug",
+                "default": "${file}"
+              },
+              "allowAll": {
+                "type": "boolean",
+                "description": "Grant all runtime capabilities (--allow-all)",
+                "default": true
+              }
+            }
+          }
+        }
       }
     ]
   }

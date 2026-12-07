@@ -1,7 +1,15 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+pub mod crypto;
+pub mod net_db;
+pub mod py_bridge;
+pub mod regex_lite;
+pub mod time_ext;
 
 #[repr(C, align(16))]
 struct ArcHeader {
@@ -11,6 +19,19 @@ struct ArcHeader {
 
 const HEADER_SIZE: usize = std::mem::size_of::<ArcHeader>();
 const HEADER_ALIGN: usize = 16;
+
+pub const CAP_FS: u64 = 1;
+pub const CAP_NET: u64 = 2;
+pub const CAP_RUN: u64 = 4;
+pub const CAP_FFI: u64 = 8;
+pub const CAP_ALL: u64 = 15;
+
+static AOT_CAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(CAP_ALL);
+
+#[no_mangle]
+pub extern "C" fn meridian_set_caps(mask: u64) {
+    AOT_CAPS.store(mask, Ordering::Relaxed);
+}
 
 /// Allocates a zero-initialized ARC-managed block and returns a pointer to its payload.
 ///
@@ -123,6 +144,10 @@ pub unsafe extern "C" fn print_str(val: *const c_char) {
 /// `path` must be null or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn meridian_file_exists(path: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FS == 0 {
+        eprintln!("PermissionDenied: 'file_exists' requires --allow-fs");
+        std::process::abort();
+    }
     if path.is_null() {
         return 0;
     }
@@ -360,6 +385,35 @@ pub unsafe extern "C" fn meridian_string_replace(
 }
 
 #[no_mangle]
+pub extern "C" fn meridian_int_to_string(v: i64) -> *const c_char {
+    alloc_c_string(&v.to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_number_to_string(bits: i64) -> *const c_char {
+    let f = f64::from_bits(bits as u64);
+    alloc_c_string(&f.to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_bool_to_string(v: i64) -> *const c_char {
+    alloc_c_string(if v != 0 { "true" } else { "false" })
+}
+
+/// Returns the C string unchanged for `.to_string()` on `String`.
+///
+/// # Safety
+/// `s` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_string_to_string(s: *const c_char) -> *const c_char {
+    if s.is_null() {
+        alloc_c_string("")
+    } else {
+        s
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn meridian_time_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -548,12 +602,22 @@ extern "C" {
     fn dlerror() -> *const c_char;
 }
 
+#[cfg(windows)]
+extern "system" {
+    fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut u8;
+    fn GetProcAddress(hModule: *mut u8, lpProcName: *const c_char) -> *mut u8;
+}
+
 /// Opens a shared library and returns `Result<Library, String>` (`{ tag, val }`).
 ///
 /// # Safety
 /// `path` must be null or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn meridian_dlopen(path: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FFI == 0 {
+        eprintln!("PermissionDenied: 'dlopen' requires --allow-ffi");
+        std::process::abort();
+    }
     let enum_ptr = unsafe { meridian_alloc(16) } as *mut i64;
     #[cfg(unix)]
     {
@@ -576,12 +640,31 @@ pub unsafe extern "C" fn meridian_dlopen(path: *const c_char) -> i64 {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let handle = if path.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { LoadLibraryA(path) }
+        };
+        if handle.is_null() {
+            unsafe {
+                *enum_ptr = 1;
+                *enum_ptr.add(1) = alloc_c_string("LoadLibraryA failed to load DLL") as i64;
+            }
+        } else {
+            unsafe {
+                *enum_ptr = 0;
+                *enum_ptr.add(1) = handle as i64;
+            }
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = path;
         unsafe {
             *enum_ptr = 1;
-            *enum_ptr.add(1) = alloc_c_string("dlopen unsupported on non-unix") as i64;
+            *enum_ptr.add(1) = alloc_c_string("dlopen unsupported on this target") as i64;
         }
     }
     enum_ptr as i64
@@ -598,6 +681,10 @@ struct AotDlsymFn {
 /// `sym` and `sig` must be valid NUL-terminated C strings.
 #[no_mangle]
 pub unsafe extern "C" fn meridian_dlsym(lib: i64, sym: *const c_char, sig: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FFI == 0 {
+        eprintln!("PermissionDenied: 'dlsym' requires --allow-ffi");
+        std::process::abort();
+    }
     let enum_ptr = unsafe { meridian_alloc(16) } as *mut i64;
     #[cfg(unix)]
     {
@@ -627,7 +714,35 @@ pub unsafe extern "C" fn meridian_dlsym(lib: i64, sym: *const c_char, sig: *cons
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if lib == 0 || sym.is_null() {
+            unsafe {
+                *enum_ptr = 1;
+                *enum_ptr.add(1) = 0;
+            }
+            return enum_ptr as i64;
+        }
+        let ptr = unsafe { GetProcAddress(lib as *mut u8, sym) };
+        if ptr.is_null() {
+            unsafe {
+                *enum_ptr = 1;
+                *enum_ptr.add(1) = 0;
+            }
+        } else {
+            let sig_str = if sig.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(sig) }.to_string_lossy().into_owned()
+            };
+            let boxed = Box::new(AotDlsymFn { ptr, sig: sig_str });
+            unsafe {
+                *enum_ptr = 0;
+                *enum_ptr.add(1) = Box::into_raw(boxed) as i64;
+            }
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = (lib, sym, sig);
         unsafe {
@@ -644,6 +759,10 @@ pub unsafe extern "C" fn meridian_dlsym(lib: i64, sym: *const c_char, sig: *cons
 /// `fn_ptr` must be from `meridian_dlsym`, and `args_ptr` from `meridian_vecdeque_new`.
 #[no_mangle]
 pub unsafe extern "C" fn meridian_dlcall(fn_ptr: i64, args_ptr: i64) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FFI == 0 {
+        eprintln!("PermissionDenied: 'dlcall' requires --allow-ffi");
+        std::process::abort();
+    }
     let enum_ptr = unsafe { meridian_alloc(16) } as *mut i64;
     if fn_ptr == 0 || args_ptr == 0 {
         unsafe {
@@ -654,22 +773,367 @@ pub unsafe extern "C" fn meridian_dlcall(fn_ptr: i64, args_ptr: i64) -> i64 {
     }
     let f = unsafe { &*(fn_ptr as *const AotDlsymFn) };
     let q = unsafe { &*(args_ptr as *const std::collections::VecDeque<i64>) };
-    if f.sig == "f64,f64->f64" && q.len() >= 2 {
-        let a = f64::from_bits(q[0] as u64);
-        let b = f64::from_bits(q[1] as u64);
-        let func: extern "C" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(f.ptr) };
-        let res = func(a, b);
+    let ok = match f.sig.as_str() {
+        "->i64" => {
+            let func: extern "C" fn() -> i64 = unsafe { std::mem::transmute(f.ptr) };
+            Some(func())
+        }
+        "i64->i64" if !q.is_empty() => {
+            let func: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(f.ptr) };
+            Some(func(q[0]))
+        }
+        "i64,i64->i64" if q.len() >= 2 => {
+            let func: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(f.ptr) };
+            Some(func(q[0], q[1]))
+        }
+        "f64->f64" if !q.is_empty() => {
+            let a = f64::from_bits(q[0] as u64);
+            let func: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(f.ptr) };
+            Some(func(a).to_bits() as i64)
+        }
+        "f64,f64->f64" if q.len() >= 2 => {
+            let a = f64::from_bits(q[0] as u64);
+            let b = f64::from_bits(q[1] as u64);
+            let func: extern "C" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(f.ptr) };
+            Some(func(a, b).to_bits() as i64)
+        }
+        "str->i64" | "str->str" if !q.is_empty() => {
+            let func: extern "C" fn(*const c_char) -> i64 = unsafe { std::mem::transmute(f.ptr) };
+            Some(func(q[0] as *const c_char))
+        }
+        "i64,str->i64" if q.len() >= 2 => {
+            let func: extern "C" fn(i64, *const c_char) -> i64 = unsafe { std::mem::transmute(f.ptr) };
+            Some(func(q[0], q[1] as *const c_char))
+        }
+        _ => None,
+    };
+    if let Some(res_val) = ok {
         unsafe {
             *enum_ptr = 0;
-            *enum_ptr.add(1) = res.to_bits() as i64;
+            *enum_ptr.add(1) = res_val;
         }
     } else {
         unsafe {
             *enum_ptr = 1;
-            *enum_ptr.add(1) = alloc_c_string("Unsupported FFI signature in AOT") as i64;
+            *enum_ptr.add(1) = alloc_c_string("Unsupported FFI signature or missing args in AOT") as i64;
         }
     }
     enum_ptr as i64
+}
+
+fn result_to_enum_ptr(res: Result<i64, String>) -> i64 {
+    let enum_ptr = unsafe { meridian_alloc(16) } as *mut i64;
+    match res {
+        Ok(v) => unsafe {
+            *enum_ptr = 0;
+            *enum_ptr.add(1) = v;
+        },
+        Err(e) => unsafe {
+            *enum_ptr = 1;
+            *enum_ptr.add(1) = alloc_c_string(&e) as i64;
+        },
+    }
+    enum_ptr as i64
+}
+
+/// Computes SHA-256 hex digest of a NUL-terminated C string.
+///
+/// # Safety
+/// `data` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_sha256(data: *const c_char) -> *const c_char {
+    let bytes = if data.is_null() {
+        &[][..]
+    } else {
+        unsafe { CStr::from_ptr(data) }.to_bytes()
+    };
+    alloc_c_string(&crypto::sha256_hex(bytes))
+}
+
+/// Computes HMAC-SHA256 hex digest.
+///
+/// # Safety
+/// Both pointers must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_hmac_sha256(key: *const c_char, data: *const c_char) -> *const c_char {
+    let k = if key.is_null() { &[][..] } else { unsafe { CStr::from_ptr(key) }.to_bytes() };
+    let d = if data.is_null() { &[][..] } else { unsafe { CStr::from_ptr(data) }.to_bytes() };
+    alloc_c_string(&crypto::hmac_sha256_hex(k, d))
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_uuid_v4() -> *const c_char {
+    alloc_c_string(&crypto::uuid_v4_string())
+}
+
+/// Performs an HTTP/HTTPS GET request (`--allow-net`), returning `Result<String, String>`.
+///
+/// # Safety
+/// `url` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_http_get(url: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_NET == 0 {
+        eprintln!("PermissionDenied: 'http_get' requires --allow-net");
+        std::process::abort();
+    }
+    let u = if url.is_null() { "" } else { unsafe { CStr::from_ptr(url) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(net_db::http_request("GET", u, None).map(|s| alloc_c_string(&s) as i64))
+}
+
+/// Performs an HTTP/HTTPS POST request (`--allow-net`), returning `Result<String, String>`.
+///
+/// # Safety
+/// All pointers must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_http_post(
+    url: *const c_char,
+    body: *const c_char,
+    content_type: *const c_char,
+) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_NET == 0 {
+        eprintln!("PermissionDenied: 'http_post' requires --allow-net");
+        std::process::abort();
+    }
+    let u = if url.is_null() { "" } else { unsafe { CStr::from_ptr(url) }.to_str().unwrap_or("") };
+    let b = if body.is_null() { "" } else { unsafe { CStr::from_ptr(body) }.to_str().unwrap_or("") };
+    let ct = if content_type.is_null() {
+        "application/json"
+    } else {
+        unsafe { CStr::from_ptr(content_type) }.to_str().unwrap_or("application/json")
+    };
+    result_to_enum_ptr(net_db::http_request("POST", u, Some((b, ct))).map(|s| alloc_c_string(&s) as i64))
+}
+
+/// Opens a SQLite database (`--allow-fs`), returning `Result<Int, String>`.
+///
+/// # Safety
+/// `path` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_sqlite_open(path: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FS == 0 {
+        eprintln!("PermissionDenied: 'sqlite_open' requires --allow-fs");
+        std::process::abort();
+    }
+    let p = if path.is_null() { ":memory:" } else { unsafe { CStr::from_ptr(path) }.to_str().unwrap_or(":memory:") };
+    result_to_enum_ptr(net_db::sqlite_open(p))
+}
+
+/// Executes a SQLite statement (`--allow-fs`), returning `Result<Int, String>`.
+///
+/// # Safety
+/// `sql` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_sqlite_exec(db: i64, sql: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FS == 0 {
+        eprintln!("PermissionDenied: 'sqlite_exec' requires --allow-fs");
+        std::process::abort();
+    }
+    let s = if sql.is_null() { "" } else { unsafe { CStr::from_ptr(sql) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(net_db::sqlite_exec(db, s))
+}
+
+/// Queries SQLite rows as a JSON string (`--allow-fs`), returning `Result<String, String>`.
+///
+/// # Safety
+/// `sql` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_sqlite_query(db: i64, sql: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FS == 0 {
+        eprintln!("PermissionDenied: 'sqlite_query' requires --allow-fs");
+        std::process::abort();
+    }
+    let s = if sql.is_null() { "" } else { unsafe { CStr::from_ptr(sql) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(net_db::sqlite_query(db, s).map(|rows| alloc_c_string(&rows) as i64))
+}
+
+static THREAD_HANDLES: OnceLock<Mutex<HashMap<i64, std::thread::JoinHandle<i64>>>> = OnceLock::new();
+static NEXT_THREAD_ID: AtomicI64 = AtomicI64::new(1);
+
+struct AotChannel {
+    tx: Mutex<std::sync::mpsc::Sender<i64>>,
+    rx: Mutex<std::sync::mpsc::Receiver<i64>>,
+}
+
+static CHANNELS: OnceLock<Mutex<HashMap<i64, std::sync::Arc<AotChannel>>>> = OnceLock::new();
+static NEXT_CHANNEL_ID: AtomicI64 = AtomicI64::new(1);
+
+/// Spawns a native OS thread executing a zero-argument Meridian closure (`fn() -> Int`).
+///
+/// # Safety
+/// `closure_ptr` must be a valid heap-allocated closure (`[fn_ptr, captures...]`).
+#[no_mangle]
+pub unsafe extern "C" fn meridian_spawn_thread(closure_ptr: i64) -> i64 {
+    if closure_ptr == 0 {
+        return 0;
+    }
+    let handle = std::thread::spawn(move || {
+        let fn_addr = unsafe { *(closure_ptr as *const usize) };
+        let func: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fn_addr) };
+        func(closure_ptr)
+    });
+    let id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+    let map = THREAD_HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap().insert(id, handle);
+    id
+}
+
+/// Joins a spawned OS thread and returns its `Int` result.
+#[no_mangle]
+pub extern "C" fn meridian_thread_join(handle_id: i64) -> i64 {
+    let map = THREAD_HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
+    let handle = map.lock().unwrap().remove(&handle_id);
+    match handle {
+        Some(h) => h.join().unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Creates a new thread-safe MPSC channel and returns its handle `Int`.
+#[no_mangle]
+pub extern "C" fn meridian_channel_new() -> i64 {
+    let (tx, rx) = std::sync::mpsc::channel::<i64>();
+    let ch = std::sync::Arc::new(AotChannel {
+        tx: Mutex::new(tx),
+        rx: Mutex::new(rx),
+    });
+    let id = NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed);
+    let map = CHANNELS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap().insert(id, ch);
+    id
+}
+
+/// Sends an `Int` value on a channel.
+#[no_mangle]
+pub extern "C" fn meridian_channel_send(ch_id: i64, val: i64) -> i64 {
+    let map = CHANNELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let ch = map.lock().unwrap().get(&ch_id).cloned();
+    if let Some(c) = ch {
+        let _ = c.tx.lock().unwrap().send(val);
+    }
+    0
+}
+
+/// Receives an `Int` value from a channel, blocking until available.
+#[no_mangle]
+pub extern "C" fn meridian_channel_recv(ch_id: i64) -> i64 {
+    let map = CHANNELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let ch = map.lock().unwrap().get(&ch_id).cloned();
+    if let Some(c) = ch {
+        c.rx.lock().unwrap().recv().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Evaluates a Python expression via `libpython` FFI (`--allow-ffi`), returning `Result<String, String>`.
+///
+/// # Safety
+/// `expr` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_py_eval(expr: *const c_char) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FFI == 0 {
+        eprintln!("PermissionDenied: 'py_eval' requires --allow-ffi");
+        std::process::abort();
+    }
+    let e = if expr.is_null() { "" } else { unsafe { CStr::from_ptr(expr) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(py_bridge::py_eval(e).map(|s| alloc_c_string(&s) as i64))
+}
+
+/// Calls `module.func(arg)` via `libpython` FFI (`--allow-ffi`), returning `Result<String, String>`.
+///
+/// # Safety
+/// All pointers must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_py_call(
+    module: *const c_char,
+    func: *const c_char,
+    arg: *const c_char,
+) -> i64 {
+    if AOT_CAPS.load(Ordering::Relaxed) & CAP_FFI == 0 {
+        eprintln!("PermissionDenied: 'py_call' requires --allow-ffi");
+        std::process::abort();
+    }
+    let m = if module.is_null() { "" } else { unsafe { CStr::from_ptr(module) }.to_str().unwrap_or("") };
+    let f = if func.is_null() { "" } else { unsafe { CStr::from_ptr(func) }.to_str().unwrap_or("") };
+    let a = if arg.is_null() { "" } else { unsafe { CStr::from_ptr(arg) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(py_bridge::py_call(m, f, a).map(|s| alloc_c_string(&s) as i64))
+}
+
+/// Returns `1` if `pattern` matches anywhere in `text`, else `0`.
+///
+/// # Safety
+/// Both pointers must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_regex_match(pattern: *const c_char, text: *const c_char) -> i64 {
+    let p = if pattern.is_null() { "" } else { unsafe { CStr::from_ptr(pattern) }.to_str().unwrap_or("") };
+    let t = if text.is_null() { "" } else { unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("") };
+    i64::from(regex_lite::regex_match(p, t))
+}
+
+/// Finds the first match of `pattern` in `text`, returning `Option<String>`.
+///
+/// # Safety
+/// Both pointers must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_regex_find(pattern: *const c_char, text: *const c_char) -> i64 {
+    let p = if pattern.is_null() { "" } else { unsafe { CStr::from_ptr(pattern) }.to_str().unwrap_or("") };
+    let t = if text.is_null() { "" } else { unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("") };
+    let enum_ptr = unsafe { meridian_alloc(16) } as *mut i64;
+    match regex_lite::regex_find(p, t) {
+        Some(m) => unsafe {
+            *enum_ptr = 0;
+            *enum_ptr.add(1) = alloc_c_string(&m) as i64;
+        },
+        None => unsafe {
+            *enum_ptr = 1;
+            *enum_ptr.add(1) = 0;
+        },
+    }
+    enum_ptr as i64
+}
+
+/// Replaces all matches of `pattern` in `text` with `replacement`.
+///
+/// # Safety
+/// All pointers must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_regex_replace(
+    pattern: *const c_char,
+    text: *const c_char,
+    replacement: *const c_char,
+) -> *const c_char {
+    let p = if pattern.is_null() { "" } else { unsafe { CStr::from_ptr(pattern) }.to_str().unwrap_or("") };
+    let t = if text.is_null() { "" } else { unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("") };
+    let r = if replacement.is_null() { "" } else { unsafe { CStr::from_ptr(replacement) }.to_str().unwrap_or("") };
+    alloc_c_string(&regex_lite::regex_replace(p, t, r))
+}
+
+/// Formats UTC epoch milliseconds with timezone `offset_minutes` as ISO-8601.
+#[no_mangle]
+pub extern "C" fn meridian_time_format_iso(epoch_ms: i64, offset_minutes: i64) -> *const c_char {
+    alloc_c_string(&time_ext::time_format_iso(epoch_ms, offset_minutes))
+}
+
+/// Parses an ISO-8601 timestamp into UTC epoch milliseconds (`Result<Int, String>`).
+///
+/// # Safety
+/// `iso` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_time_parse_iso(iso: *const c_char) -> i64 {
+    let s = if iso.is_null() { "" } else { unsafe { CStr::from_ptr(iso) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(time_ext::time_parse_iso(s))
+}
+
+/// Adds `days` to `epoch_ms`.
+#[no_mangle]
+pub extern "C" fn meridian_time_add_days(epoch_ms: i64, days: i64) -> i64 {
+    epoch_ms.saturating_add(days.saturating_mul(86_400_000))
+}
+
+/// Returns `a_ms - b_ms`.
+#[no_mangle]
+pub extern "C" fn meridian_time_diff_ms(a_ms: i64, b_ms: i64) -> i64 {
+    a_ms.saturating_sub(b_ms)
 }
 
 #[cfg(test)]

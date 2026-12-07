@@ -1,0 +1,29 @@
+// meridian-time: ISO-8601 timestamps, timezone offsets, and durations.
+
+fn format_utc(epoch_ms: Int) -> String {
+    time_format_iso(epoch_ms, 0)
+}
+
+fn format_offset(epoch_ms: Int, offset_minutes: Int) -> String {
+    time_format_iso(epoch_ms, offset_minutes)
+}
+
+fn parse_iso(iso: String) -> Result<Int, String> {
+    time_parse_iso(iso)
+}
+
+fn add_days(epoch_ms: Int, days: Int) -> Int {
+    time_add_days(epoch_ms, days)
+}
+
+#[test]
+fn test_meridian_time() {
+    match parse_iso("2026-12-07T16:00:00+05:30") {
+        Result::Ok(ms) => {
+            assert_eq(format_utc(ms), "2026-12-07T10:30:00Z");
+            assert_eq(format_offset(ms, 330), "2026-12-07T16:00:00+05:30");
+            assert_eq(format_utc(add_days(ms, 1)), "2026-12-08T10:30:00Z");
+        }
+        Result::Err(_) => { assert(false); }
+    }
+}

@@ -14,6 +14,8 @@ use std::collections::HashMap;
 
 pub mod aot;
 pub use aot::AOTCompiler;
+pub mod wasm;
+pub use wasm::WasmCompiler;
 
 pub struct JITCompiler {
     module: JITModule,

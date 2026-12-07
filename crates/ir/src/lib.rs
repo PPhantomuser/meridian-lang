@@ -67,6 +67,8 @@ pub enum ConstValue {
 pub struct Chunk {
     pub instructions: Vec<Opcode>,
     pub constants: Vec<ConstValue>,
+    pub byte_offsets: Vec<usize>,
+    pub local_names: Vec<(String, Register)>,
 }
 
 impl Chunk {
@@ -224,6 +226,14 @@ impl Compiler {
     }
 
     fn compile_stmt(&mut self, stmt: &Stmt) {
+        let span_start = stmt.span().start;
+        self.compile_stmt_inner(stmt);
+        if self.current_chunk.byte_offsets.len() < self.current_chunk.instructions.len() {
+            self.current_chunk.byte_offsets.resize(self.current_chunk.instructions.len(), span_start);
+        }
+    }
+
+    fn compile_stmt_inner(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::TraitDef { .. } => {
                 // Ignore, purely compile time
@@ -233,6 +243,16 @@ impl Compiler {
                 let var_reg = self.alloc_reg();
                 self.current_chunk.instructions.push(Opcode::Move(var_reg, val_reg));
                 self.locals.insert(name.clone(), var_reg);
+                self.current_chunk.local_names.push((name.clone(), var_reg));
+            }
+            Stmt::LetTuple { names, initializer, .. } => {
+                let tuple_reg = self.compile_expr(initializer);
+                for (i, name) in names.iter().enumerate() {
+                    let elem_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::FieldAccess(elem_reg, tuple_reg, i));
+                    self.locals.insert(name.clone(), elem_reg);
+                    self.current_chunk.local_names.push((name.clone(), elem_reg));
+                }
             }
             Stmt::Print(expr, _) => {
                 let print_type = if let Some(ty) = self.type_map.get(&expr.span()) {
@@ -554,6 +574,61 @@ impl Compiler {
                     self.current_chunk.instructions.push(Opcode::Move(dest, arg_regs[1]));
                     let end_offset = self.current_chunk.instructions.len();
                     self.current_chunk.instructions[jump_end] = Opcode::Jump(end_offset);
+                    return dest;
+                }
+                if actual_name == "__builtin_array_map" || actual_name == "__builtin_array_filter" {
+                    let is_filter = actual_name == "__builtin_array_filter";
+                    self.current_chunk.instructions.push(Opcode::MakeArray(dest, 0, 0));
+
+                    let len_arg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(len_arg, obj_reg));
+                    let len_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Call(len_reg, "array_len".to_string(), len_arg, 1));
+
+                    let zero_idx = self.current_chunk.add_constant(ConstValue::Int(0));
+                    let one_idx = self.current_chunk.add_constant(ConstValue::Int(1));
+                    let idx_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(idx_reg, zero_idx));
+                    let one_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(one_reg, one_idx));
+
+                    let loop_start = self.current_chunk.instructions.len();
+                    let cond_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Lt(cond_reg, idx_reg, len_reg, false));
+                    let jump_done = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0));
+
+                    let elem_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::ArrayIndex(elem_reg, obj_reg, idx_reg));
+                    let call_arg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(call_arg, elem_reg));
+                    let fn_out = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::CallClosure(fn_out, arg_regs[1], call_arg, 1));
+
+                    let skip_push_idx = if is_filter {
+                        let j = self.current_chunk.instructions.len();
+                        self.current_chunk.instructions.push(Opcode::JumpIfFalse(fn_out, 0));
+                        Some(j)
+                    } else {
+                        None
+                    };
+
+                    let push_args = self.alloc_reg();
+                    self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(push_args, dest));
+                    self.current_chunk.instructions.push(Opcode::Move(push_args + 1, if is_filter { elem_reg } else { fn_out }));
+                    let push_tmp = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Call(push_tmp, "array_push".to_string(), push_args, 2));
+
+                    if let Some(j) = skip_push_idx {
+                        let after_push = self.current_chunk.instructions.len();
+                        self.current_chunk.instructions[j] = Opcode::JumpIfFalse(fn_out, after_push);
+                    }
+
+                    self.current_chunk.instructions.push(Opcode::Add(idx_reg, idx_reg, one_reg, false));
+                    self.current_chunk.instructions.push(Opcode::Jump(loop_start));
+                    let end_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_done] = Opcode::JumpIfFalse(cond_reg, end_offset);
                     return dest;
                 }
 
@@ -909,6 +984,26 @@ impl Compiler {
                 }
             }
             Expr::Error(_) => { 0 },
+            Expr::TupleInit { elements, .. } => {
+                let mut val_regs = Vec::new();
+                for el in elements {
+                    val_regs.push(self.compile_expr(el));
+                }
+                let start_reg = self.alloc_reg();
+                for (i, reg) in val_regs.iter().enumerate() {
+                    if i > 0 { self.alloc_reg(); }
+                    self.current_chunk.instructions.push(Opcode::Move(start_reg + i, *reg));
+                }
+                let dest = self.alloc_reg();
+                self.current_chunk.instructions.push(Opcode::MakeStruct(dest, val_regs.len(), start_reg));
+                dest
+            }
+            Expr::TupleIndex { object, index, .. } => {
+                let obj_reg = self.compile_expr(object);
+                let dest = self.alloc_reg();
+                self.current_chunk.instructions.push(Opcode::FieldAccess(dest, obj_reg, *index));
+                dest
+            }
             Expr::Closure { params, body, .. } => {
                 let mut bound: std::collections::HashSet<String> =
                     params.iter().map(|(n, _)| n.clone()).collect();
@@ -1111,6 +1206,12 @@ impl Compiler {
                 Self::collect_captures_expr(initializer, bound, outer_locals, out);
                 bound.insert(name.clone());
             }
+            Stmt::LetTuple { names, initializer, .. } => {
+                Self::collect_captures_expr(initializer, bound, outer_locals, out);
+                for n in names {
+                    bound.insert(n.clone());
+                }
+            }
             Stmt::Return(Some(e), _) | Stmt::Print(e, _) | Stmt::Expr(e) => {
                 Self::collect_captures_expr(e, bound, outer_locals, out);
             }
@@ -1158,7 +1259,8 @@ impl Compiler {
             | Expr::Dereference { expr: operand, .. }
             | Expr::Await { expr: operand, .. }
             | Expr::Spawn { expr: operand, .. }
-            | Expr::FieldAccess { object: operand, .. } => {
+            | Expr::FieldAccess { object: operand, .. }
+            | Expr::TupleIndex { object: operand, .. } => {
                 Self::collect_captures_expr(operand, bound, outer_locals, out);
             }
             Expr::FieldAssign { object, value, .. } => {
@@ -1184,7 +1286,9 @@ impl Compiler {
                     Self::collect_captures_expr(arg, bound, outer_locals, out);
                 }
             }
-            Expr::ArrayInit { elements, .. } | Expr::EnumInit { values: elements, .. } => {
+            Expr::ArrayInit { elements, .. }
+            | Expr::TupleInit { elements, .. }
+            | Expr::EnumInit { values: elements, .. } => {
                 for el in elements {
                     Self::collect_captures_expr(el, bound, outer_locals, out);
                 }

@@ -5,6 +5,7 @@ pub enum TokenKind {
     Identifier(String),
     Number(f64),
     String(String),
+    FString(String),
     Let,
     Mut,
     Print,
@@ -197,6 +198,14 @@ impl<'a> Lexer<'a> {
                 '|' => return Token { kind: TokenKind::Pipe, span: Span::new(start, start + 1) },
                 '?' => return Token { kind: TokenKind::Question, span: Span::new(start, start + 1) },
                 '"' => return self.lex_string(start),
+                'f' if matches!(self.chars.peek(), Some(&(_, '"'))) => {
+                    self.chars.next(); // consume '"'
+                    let mut tok = self.lex_string(start);
+                    if let TokenKind::String(s) = tok.kind {
+                        tok.kind = TokenKind::FString(s);
+                    }
+                    return tok;
+                }
                 _ if ch.is_ascii_digit() => return self.lex_number(start, ch),
                 _ if ch.is_alphabetic() || ch == '_' => return self.lex_identifier(start, ch),
                 _ => {

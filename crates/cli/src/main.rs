@@ -12,6 +12,7 @@ use meridian_diagnostics::{Diagnostic, DiagnosticCategory, Span};
 use meridian_ast::{Program, Stmt};
 
 mod resolver;
+mod dap;
 
 
 
@@ -79,6 +80,8 @@ enum Commands {
     },
     Build {
         file: Option<String>,
+        #[arg(long, default_value = "native")]
+        target: String,
         #[arg(long)]
         allow_net: bool,
         #[arg(long)]
@@ -92,6 +95,7 @@ enum Commands {
     },
     Audit,
     Lsp,
+    Dap,
     New { name: String },
     Repl,
     Pkg {
@@ -104,6 +108,10 @@ enum Commands {
 pub enum PkgCommands {
     Fetch,
     Search { name: String },
+    Login {
+        #[arg(long)]
+        token: Option<String>,
+    },
     Publish { source: String, commit: String },
 }
 
@@ -301,6 +309,9 @@ fn main() {
         Commands::Lsp => {
             meridian_lsp::run_server();
         }
+        Commands::Dap => {
+            dap::start_dap_stdio();
+        }
         Commands::New { name } => {
             if let Err(e) = scaffold_project(name) {
                 eprintln!("Error creating project '{}': {}", name, e);
@@ -350,6 +361,28 @@ fn main() {
                         eprintln!("Package '{}' not found in registry.", name);
                     }
                 }
+                PkgCommands::Login { token } => {
+                    let tok = match token {
+                        Some(t) => t.clone(),
+                        None => {
+                            eprintln!("Reading token from MERIDIAN_REGISTRY_TOKEN or stdin...");
+                            if let Ok(env_tok) = std::env::var("MERIDIAN_REGISTRY_TOKEN") {
+                                env_tok
+                            } else {
+                                let mut line = String::new();
+                                let _ = std::io::stdin().read_line(&mut line);
+                                line
+                            }
+                        }
+                    };
+                    match resolver::registry::save_credentials_token(&tok) {
+                        Ok(path) => println!("Saved registry token to {}", path.display()),
+                        Err(e) => {
+                            eprintln!("Login error: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 PkgCommands::Publish { source, commit } => {
                     let current_dir = std::env::current_dir().unwrap();
                     let toml_path = current_dir.join("Meridian.toml");
@@ -379,10 +412,26 @@ fn main() {
                     let deps_opt = if deps.is_empty() { None } else { Some(deps) };
                     match resolver::registry::generate_publish_payload(&pkg_name, &version, source, commit, deps_opt) {
                         Ok(json) => {
-                            println!("Successfully generated registry metadata for {} v{}!\n", pkg_name, version);
-                            println!("To publish your package, please submit a Pull Request to:");
-                            println!("https://github.com/meridian-lang/registry\n");
-                            println!("Add the following content to a file named `index/{}.json`:\n", pkg_name);
+                            if let (Ok(api_base), Some(tok)) = (
+                                std::env::var("MERIDIAN_REGISTRY_API"),
+                                resolver::registry::load_credentials_token(),
+                            ) {
+                                match resolver::registry::publish_to_registry(&api_base, &tok, &pkg_name, &json) {
+                                    Ok(resp) => {
+                                        println!("Published {} v{} to {}! {}", pkg_name, version, api_base, resp);
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("{}", e);
+                                        std::process::exit(1);
+                                    }
+                                }
+                            }
+                            let index_file = resolver::registry::get_index_dir().join(format!("{}.json", pkg_name));
+                            let _ = fs::write(&index_file, &json);
+                            println!("Successfully generated registry metadata for {} v{} (cached at {})!\n", pkg_name, version, index_file.display());
+                            println!("To publish to a hosted registry, run `meridian pkg login --token <TOKEN>` and set MERIDIAN_REGISTRY_API,");
+                            println!("or submit a Pull Request to https://github.com/meridian-lang/registry with `index/{}.json`:\n", pkg_name);
                             println!("{}", json);
                         }
                         Err(e) => {
@@ -393,7 +442,7 @@ fn main() {
                 }
             }
         }
-        Commands::Build { file, allow_net, allow_fs, allow_run, allow_ffi, allow_all } => {
+        Commands::Build { file, target, allow_net, allow_fs, allow_run, allow_ffi, allow_all } => {
             let mut visited = HashSet::new();
             let mut diagnostics = Vec::new();
             
@@ -450,8 +499,31 @@ fn main() {
                 let mut compiler = Compiler::new(analyzer.type_map, analyzer.resolved_names, analyzer.auto_borrows, struct_layouts, enum_layouts);
                 let program_ir = compiler.compile(&program);
 
+                if target == "wasm32" || target == "wasm" {
+                    let mut wasm = meridian_backend_cranelift::WasmCompiler::new();
+                    let wasm_bytes = match wasm.compile_to_wasm(&program_ir) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            eprintln!("WASM Compilation Error: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
+                    let wasm_path = entry_file.with_extension("wasm");
+                    fs::write(&wasm_path, wasm_bytes).unwrap();
+                    println!("Successfully built WebAssembly module: {}", wasm_path.display());
+                    return;
+                }
+
+                let caps_mask: u64 = if *allow_all {
+                    15
+                } else {
+                    (*allow_fs as u64)
+                        | ((*allow_net as u64) << 1)
+                        | ((*allow_run as u64) << 2)
+                        | ((*allow_ffi as u64) << 3)
+                };
                 let aot = meridian_backend_cranelift::AOTCompiler::new();
-                let object_bytes = match aot.compile_to_object(&program_ir) {
+                let object_bytes = match aot.compile_to_object_with_caps(&program_ir, caps_mask) {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         eprintln!("AOT Compilation Error: {}", e);
@@ -459,24 +531,32 @@ fn main() {
                     }
                 };
                 let obj_path = entry_file.with_extension("o");
-                let bin_path = entry_file.with_extension("");
+                let bin_path = if cfg!(target_os = "windows") {
+                    entry_file.with_extension("exe")
+                } else {
+                    entry_file.with_extension("")
+                };
                 let c_runtime_path = entry_file.with_file_name("meridian_runtime.c");
                 fs::write(&obj_path, object_bytes).unwrap();
 
                 let runtime_lib = std::env::current_exe().ok().and_then(|exe| {
                     let dir = exe.parent()?;
-                    [
-                        dir.join("libmeridian_runtime.a"),
-                        dir.parent().map(|p| p.join("libmeridian_runtime.a")).unwrap_or_default(),
-                    ]
-                    .into_iter()
-                    .find(|p| p.is_file())
+                    let lib_names: &[&str] = if cfg!(target_os = "windows") {
+                        &["meridian_runtime.lib", "libmeridian_runtime.a"]
+                    } else {
+                        &["libmeridian_runtime.a"]
+                    };
+                    let mut candidates = Vec::new();
+                    for name in lib_names {
+                        candidates.push(dir.join(name));
+                        if let Some(parent) = dir.parent() {
+                            candidates.push(parent.join(name));
+                        }
+                    }
+                    candidates.into_iter().find(|p| p.is_file())
                 });
 
-                let mut cc_cmd = std::process::Command::new("cc");
-                cc_cmd.arg(&obj_path);
-
-                if let Some(lib_path) = runtime_lib {
+                if runtime_lib.is_some() {
                     let entry_c = r#"
 int main(int argc, char** argv) {
     extern int meridian_main();
@@ -484,7 +564,6 @@ int main(int argc, char** argv) {
 }
 "#;
                     fs::write(&c_runtime_path, entry_c).unwrap();
-                    cc_cmd.arg(&c_runtime_path).arg(lib_path);
                 } else {
                     let runtime_c = r#"
 #include <stdio.h>
@@ -513,17 +592,10 @@ int main(int argc, char** argv) {
 }
 "#;
                     fs::write(&c_runtime_path, runtime_c).unwrap();
-                    cc_cmd.arg(&c_runtime_path);
                 }
 
-                // Link with system cc
-                let status = cc_cmd
-                    .arg("-o")
-                    .arg(&bin_path)
-                    .status()
-                    .unwrap();
-
-                if status.success() {
+                let linked = link_aot_executable(&obj_path, &c_runtime_path, runtime_lib.as_deref(), &bin_path);
+                if linked {
                     println!("Successfully built executable: {}", bin_path.display());
                 } else {
                     eprintln!("Error: Linker failed to create executable");
@@ -979,6 +1051,57 @@ fn run_repl() {
             Err(e) => eprintln!("Runtime Error: {}", e.message),
         }
     }
+}
+
+fn link_aot_executable(
+    obj_path: &std::path::Path,
+    c_runtime_path: &std::path::Path,
+    runtime_lib: Option<&std::path::Path>,
+    bin_path: &std::path::Path,
+) -> bool {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["clang", "gcc", "cc", "cl"]
+    } else {
+        &["cc", "clang", "gcc"]
+    };
+
+    for &linker in candidates {
+        let mut cmd = std::process::Command::new(linker);
+        if linker == "cl" {
+            cmd.arg("/nologo")
+                .arg(format!("/Fe:{}", bin_path.display()))
+                .arg(obj_path)
+                .arg(c_runtime_path);
+            if let Some(lib) = runtime_lib {
+                cmd.arg(lib)
+                    .arg("/link")
+                    .arg("ws2_32.lib")
+                    .arg("userenv.lib")
+                    .arg("bcrypt.lib")
+                    .arg("advapi32.lib");
+            }
+        } else {
+            cmd.arg(obj_path).arg(c_runtime_path);
+            if let Some(lib) = runtime_lib {
+                cmd.arg(lib);
+                if cfg!(target_os = "windows") {
+                    cmd.args(["-lws2_32", "-luserenv", "-lbcrypt", "-ladvapi32"]);
+                }
+            }
+            cmd.arg("-o").arg(bin_path);
+        }
+
+        match cmd.status() {
+            Ok(status) => return status.success(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    eprintln!(
+        "Error: No C linker found (tried {}). Install clang, gcc, or MSVC Build Tools.",
+        candidates.join(", ")
+    );
+    false
 }
 
 #[cfg(test)]

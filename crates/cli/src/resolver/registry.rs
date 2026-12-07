@@ -99,6 +99,64 @@ pub fn get_package_index(pkg_name: &str) -> Option<RegistryIndex> {
     }
 }
 
+pub fn get_credentials_path() -> PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(home).join(".meridian");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("credentials.json")
+}
+
+pub fn save_credentials_token(token: &str) -> Result<PathBuf, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("Registry token cannot be empty".to_string());
+    }
+    let path = get_credentials_path();
+    let payload = serde_json::json!({ "token": trimmed });
+    fs::write(&path, serde_json::to_string_pretty(&payload).unwrap())
+        .map_err(|e| format!("Failed to save credentials: {}", e))?;
+    Ok(path)
+}
+
+pub fn load_credentials_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("MERIDIAN_REGISTRY_TOKEN") {
+        if !tok.trim().is_empty() {
+            return Some(tok.trim().to_string());
+        }
+    }
+    let path = get_credentials_path();
+    let raw = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("token").and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+pub fn publish_to_registry(
+    api_base: &str,
+    token: &str,
+    pkg_name: &str,
+    payload_json: &str,
+) -> Result<String, String> {
+    if !is_valid_package_name(pkg_name) {
+        return Err(format!("Invalid package name '{}'", pkg_name));
+    }
+    let url = format!("{}/api/v1/packages/{}", api_base.trim_end_matches('/'), pkg_name);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {}", token))
+        .set("Content-Type", "application/json")
+        .send_string(payload_json)
+        .map_err(|e| format!("Registry publish failed: {}", e))?;
+    let body = resp.into_string().unwrap_or_default();
+    let index_file = get_index_dir().join(format!("{}.json", pkg_name));
+    let _ = fs::write(index_file, payload_json);
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +168,33 @@ mod tests {
         assert!(!is_valid_package_name("../secret"));
         assert!(!is_valid_package_name("foo/bar"));
         assert!(!is_valid_package_name(""));
+    }
+
+    #[test]
+    fn test_publish_to_registry_sends_auth_and_payload() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            stream.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+
+        let payload = generate_publish_payload("demo-pkg", "0.3.1", "https://example.com/demo", "abc123", None).unwrap();
+        let api_base = format!("http://{}", addr);
+        let res = publish_to_registry(&api_base, "tok_secret_123", "demo-pkg", &payload).unwrap();
+        assert_eq!(res, "{\"ok\":true}");
+
+        let raw_req = handle.join().unwrap();
+        assert!(raw_req.contains("POST /api/v1/packages/demo-pkg"));
+        assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer tok_secret_123"));
+        assert!(raw_req.contains("demo-pkg"));
     }
 }

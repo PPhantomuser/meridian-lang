@@ -119,7 +119,7 @@ impl Linter {
                     self.lint_expr(body);
                 }
             }
-            Stmt::Let { initializer, .. } => self.lint_expr(initializer),
+            Stmt::Let { initializer, .. } | Stmt::LetTuple { initializer, .. } => self.lint_expr(initializer),
             Stmt::Return(Some(expr), _) | Stmt::Print(expr, _) | Stmt::Expr(expr) => {
                 self.lint_expr(expr);
             }
@@ -137,7 +137,7 @@ impl Linter {
         for stmt in stmts {
             let span = match stmt {
                 Stmt::Import(_, s) => *s,
-                Stmt::Let { span, .. } => *span,
+                Stmt::Let { span, .. } | Stmt::LetTuple { span, .. } => *span,
                 Stmt::Expr(e) => {
                     // Expr has its own span, but we need to fetch it
                     // For now, we can just use a dummy span or implement a span() method on Expr.
@@ -205,6 +205,8 @@ impl Linter {
             Expr::FieldAccess { span, .. } => *span,
             Expr::FieldAssign { span, .. } => *span,
             Expr::ArrayInit { span, .. } => *span,
+            Expr::TupleInit { span, .. } => *span,
+            Expr::TupleIndex { span, .. } => *span,
             Expr::Match { span, .. } => *span,
             Expr::EnumInit { span, .. } => *span,
             Expr::Try(_, span) => *span,
@@ -235,6 +237,7 @@ impl Linter {
             | Expr::Group(operand, _)
             | Expr::Try(operand, _)
             | Expr::Cast { expr: operand, .. }
+            | Expr::TupleIndex { object: operand, .. }
             | Expr::Closure { body: operand, .. }
             | Expr::Borrow { expr: operand, .. }
             | Expr::Dereference { expr: operand, .. }
@@ -260,6 +263,11 @@ impl Linter {
                 }
             }
             Expr::FieldAccess { object, .. } => self.lint_expr(object),
+            Expr::TupleInit { elements, .. } => {
+                for el in elements {
+                    self.lint_expr(el);
+                }
+            }
             Expr::FieldAssign { object, value, .. } => {
                 self.lint_expr(object);
                 self.lint_expr(value);

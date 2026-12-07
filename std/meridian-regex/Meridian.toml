@@ -1,0 +1,6 @@
+[package]
+name = "meridian-regex"
+version = "0.3.1"
+edition = "2024"
+description = "Built-in regular expression matching, search, and replacement for Meridian."
+license = "MIT"

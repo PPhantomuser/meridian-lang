@@ -58,6 +58,19 @@ impl Formatter {
                 self.format_expr(initializer);
                 self.output.push(';');
             }
+            Stmt::LetTuple { names, type_annotation, initializer, .. } => {
+                self.push_indent();
+                self.output.push_str("let (");
+                self.output.push_str(&names.join(", "));
+                self.output.push(')');
+                if let Some(ty) = type_annotation {
+                    self.output.push_str(": ");
+                    self.format_type(ty);
+                }
+                self.output.push_str(" = ");
+                self.format_expr(initializer);
+                self.output.push(';');
+            }
             Stmt::Print(expr, _) => {
                 self.push_indent();
                 self.output.push_str("print ");
@@ -293,6 +306,16 @@ impl Formatter {
                 }
                 self.output.push_str(") -> ");
                 self.format_type(ret);
+            }
+            Type::Tuple(elems) => {
+                self.output.push('(');
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.output.push_str(", ");
+                    }
+                    self.format_type(e);
+                }
+                self.output.push(')');
             }
             Type::Generic(name, args) => {
                 self.output.push_str(name);
@@ -577,6 +600,21 @@ impl Formatter {
                 self.format_expr(expr);
                 self.output.push_str(" as ");
                 self.format_type(target_type);
+            }
+            Expr::TupleInit { elements, .. } => {
+                self.output.push('(');
+                for (i, el) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.output.push_str(", ");
+                    }
+                    self.format_expr(el);
+                }
+                self.output.push(')');
+            }
+            Expr::TupleIndex { object, index, .. } => {
+                self.format_expr(object);
+                self.output.push('.');
+                self.output.push_str(&index.to_string());
             }
             Expr::Closure { params, return_type, body, .. } => {
                 self.output.push('|');

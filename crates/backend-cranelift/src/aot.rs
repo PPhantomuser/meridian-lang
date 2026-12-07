@@ -23,7 +23,10 @@ pub struct AOTCompiler {
     print_bool_func_id: FuncId,
     print_str_func_id: FuncId,
     malloc_func_id: FuncId,
+    release_func_id: FuncId,
+    set_caps_func_id: FuncId,
     string_counter: usize,
+    caps_mask: u64,
 }
 
 impl Default for AOTCompiler {
@@ -77,6 +80,16 @@ impl AOTCompiler {
         let malloc_func_id = module
             .declare_function("meridian_alloc", Linkage::Import, &malloc_sig)
             .unwrap();
+        let mut release_sig = module.make_signature();
+        release_sig.params.push(AbiParam::new(types::I64));
+        let release_func_id = module
+            .declare_function("meridian_release", Linkage::Import, &release_sig)
+            .unwrap();
+        let mut set_caps_sig = module.make_signature();
+        set_caps_sig.params.push(AbiParam::new(types::I64));
+        let set_caps_func_id = module
+            .declare_function("meridian_set_caps", Linkage::Import, &set_caps_sig)
+            .unwrap();
         let mut print_str_sig = module.make_signature();
         print_str_sig.params.push(AbiParam::new(types::I64)); // pointer to char
         let print_str_func_id = module
@@ -95,8 +108,16 @@ impl AOTCompiler {
             print_bool_func_id,
             print_str_func_id,
             malloc_func_id,
+            release_func_id,
+            set_caps_func_id,
             string_counter: 0,
+            caps_mask: 15,
         }
+    }
+
+    pub fn compile_to_object_with_caps(mut self, program_ir: &ProgramIR, caps_mask: u64) -> Result<Vec<u8>, String> {
+        self.caps_mask = caps_mask;
+        self.compile_to_object(program_ir)
     }
 
     pub fn compile_to_object(mut self, program_ir: &ProgramIR) -> Result<Vec<u8>, String> {
@@ -155,11 +176,37 @@ impl AOTCompiler {
                 self.functions.insert(mer_name.to_string(), func_id);
             }
         }
-        let extra_ffi_builtins: [(&str, &str, usize); 4] = [
+        let extra_ffi_builtins: [(&str, &str, usize); 30] = [
             ("vecdeque_pop_front", "meridian_vecdeque_pop_front", 1),
             ("dlopen", "meridian_dlopen", 1),
             ("dlsym", "meridian_dlsym", 3),
             ("dlcall", "meridian_dlcall", 2),
+            ("int_to_string", "meridian_int_to_string", 1),
+            ("number_to_string", "meridian_number_to_string", 1),
+            ("bool_to_string", "meridian_bool_to_string", 1),
+            ("string_to_string", "meridian_string_to_string", 1),
+            ("sha256", "meridian_sha256", 1),
+            ("hmac_sha256", "meridian_hmac_sha256", 2),
+            ("uuid_v4", "meridian_uuid_v4", 0),
+            ("http_get", "meridian_http_get", 1),
+            ("http_post", "meridian_http_post", 3),
+            ("sqlite_open", "meridian_sqlite_open", 1),
+            ("sqlite_exec", "meridian_sqlite_exec", 2),
+            ("sqlite_query", "meridian_sqlite_query", 2),
+            ("spawn_thread", "meridian_spawn_thread", 1),
+            ("thread_join", "meridian_thread_join", 1),
+            ("channel_new", "meridian_channel_new", 0),
+            ("send", "meridian_channel_send", 2),
+            ("recv", "meridian_channel_recv", 1),
+            ("py_eval", "meridian_py_eval", 1),
+            ("py_call", "meridian_py_call", 3),
+            ("regex_match", "meridian_regex_match", 2),
+            ("regex_find", "meridian_regex_find", 2),
+            ("regex_replace", "meridian_regex_replace", 3),
+            ("time_format_iso", "meridian_time_format_iso", 2),
+            ("time_parse_iso", "meridian_time_parse_iso", 1),
+            ("time_add_days", "meridian_time_add_days", 2),
+            ("time_diff_ms", "meridian_time_diff_ms", 2),
         ];
         for (mer_name, c_name, argc) in extra_ffi_builtins {
             if !self.functions.contains_key(mer_name) {
@@ -235,6 +282,11 @@ impl AOTCompiler {
         for i in 0..arg_count {
             let val = builder.block_params(entry_block)[i];
             store_reg(&mut builder, &borrow_slots, i, val);
+        }
+        if !has_return {
+            let local_set_caps = self.module.declare_func_in_func(self.set_caps_func_id, builder.func);
+            let mask_val = builder.ins().iconst(types::I64, self.caps_mask as i64);
+            builder.ins().call(local_set_caps, &[mask_val]);
         }
 
         let mut blocks = vec![entry_block];
@@ -700,10 +752,23 @@ impl AOTCompiler {
                     
                     block_terminated = true;
                 }
-                Opcode::AsyncCall(..) |
-                Opcode::Await(..) |
-                Opcode::Spawn(..) => {
-                    return Err("Async opcodes are not supported in AOT MVP (fallback to VM recommended)".to_string());
+                Opcode::AsyncCall(dest, name, arg_start, arg_count) => {
+                    if let Some(func_id) = self.functions.get(name) {
+                        let mut call_args = Vec::new();
+                        for a in 0..*arg_count {
+                            call_args.push(load_reg(&mut builder, &borrow_slots, *arg_start + a));
+                        }
+                        let local_func = self.module.declare_func_in_func(*func_id, builder.func);
+                        let call = builder.ins().call(local_func, &call_args);
+                        let res = builder.inst_results(call)[0];
+                        store_reg(&mut builder, &borrow_slots, *dest, res);
+                    } else {
+                        return Err(format!("Async function not found in AOT: {}", name));
+                    }
+                }
+                Opcode::Spawn(dest, expr_reg) | Opcode::Await(dest, expr_reg) => {
+                    let val = load_reg(&mut builder, &borrow_slots, *expr_reg);
+                    store_reg(&mut builder, &borrow_slots, *dest, val);
                 }
                 _ => {
                     return Err(format!("Unsupported opcode in AOT prototype: {:?}", inst));
@@ -819,6 +884,7 @@ mod tests {
                     Opcode::Mul(122, 120, 121, false),
                     Opcode::Print(122, PrintType::Int),
                 ],
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -838,6 +904,7 @@ mod tests {
                     Opcode::MakeArray(2, 0, 1),
                     Opcode::MakeEnum(3, 0, 0, 1),
                 ],
+                ..Default::default()
             },
             ..Default::default()
         };

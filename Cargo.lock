@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "meridian_cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "flate2",
@@ -816,6 +816,7 @@ version = "0.1.0"
 dependencies = [
  "libloading",
  "meridian_ir",
+ "meridian_runtime",
  "meridian_vm",
  "serde_json",
 ]

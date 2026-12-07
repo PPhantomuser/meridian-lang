@@ -170,6 +170,28 @@ impl SemanticAnalyzer {
             ("math_pow", vec![Type::Number, Type::Number], Type::Number),
             ("math_floor", vec![Type::Number], Type::Number),
             ("math_ceil", vec![Type::Number], Type::Number),
+            ("sha256", vec![Type::String], Type::String),
+            ("hmac_sha256", vec![Type::String, Type::String], Type::String),
+            ("uuid_v4", vec![], Type::String),
+            ("http_get", vec![Type::String], Type::Result(Box::new(Type::String), Box::new(Type::String))),
+            ("http_post", vec![Type::String, Type::String, Type::String], Type::Result(Box::new(Type::String), Box::new(Type::String))),
+            ("sqlite_open", vec![Type::String], Type::Result(Box::new(Type::Int), Box::new(Type::String))),
+            ("sqlite_exec", vec![Type::Int, Type::String], Type::Result(Box::new(Type::Int), Box::new(Type::String))),
+            ("sqlite_query", vec![Type::Int, Type::String], Type::Result(Box::new(Type::String), Box::new(Type::String))),
+            ("spawn_thread", vec![Type::Function(vec![], Box::new(Type::Int))], Type::Int),
+            ("thread_join", vec![Type::Int], Type::Int),
+            ("channel_new", vec![], Type::Int),
+            ("send", vec![Type::Int, Type::Int], Type::Int),
+            ("recv", vec![Type::Int], Type::Int),
+            ("py_eval", vec![Type::String], Type::Result(Box::new(Type::String), Box::new(Type::String))),
+            ("py_call", vec![Type::String, Type::String, Type::String], Type::Result(Box::new(Type::String), Box::new(Type::String))),
+            ("regex_match", vec![Type::String, Type::String], Type::Bool),
+            ("regex_find", vec![Type::String, Type::String], Type::Option(Box::new(Type::String))),
+            ("regex_replace", vec![Type::String, Type::String, Type::String], Type::String),
+            ("time_format_iso", vec![Type::Int, Type::Int], Type::String),
+            ("time_parse_iso", vec![Type::String], Type::Result(Box::new(Type::Int), Box::new(Type::String))),
+            ("time_add_days", vec![Type::Int, Type::Int], Type::Int),
+            ("time_diff_ms", vec![Type::Int, Type::Int], Type::Int),
         ];
 
         for (name, params, ret) in native_funcs {
@@ -210,6 +232,9 @@ impl SemanticAnalyzer {
             }
             (Type::Array(inner1), Type::Array(inner2)) => {
                 self.types_compatible(inner1, inner2)
+            }
+            (Type::Tuple(e1), Type::Tuple(e2)) => {
+                e1.len() == e2.len() && e1.iter().zip(e2.iter()).all(|(a, b)| self.types_compatible(a, b))
             }
             (Type::Future(inner1), Type::Future(inner2)) => {
                 self.types_compatible(inner1, inner2)
@@ -281,9 +306,92 @@ impl SemanticAnalyzer {
                     self.resolved_names.insert(span, "array_pop".to_string());
                     Some(Type::Option(elem_ty.clone()))
                 }
+                "map" => {
+                    let ret_ty = if self.check_builtin_arity(method_name, 1, arg_types.len(), span) {
+                        if let Type::Function(params, ret) = &arg_types[0] {
+                            if params.len() != 1 || !self.types_compatible(elem_ty, &params[0]) {
+                                self.diagnostics.push(Diagnostic::new(
+                                    format!("Type mismatch in 'map' closure: expected fn({:?}) -> _, found {:?}", elem_ty, arg_types[0]),
+                                    "MER0102".to_string(),
+                                    arguments[0].span(),
+                                    DiagnosticCategory::Type,
+                                    None,
+                                ));
+                            }
+                            (**ret).clone()
+                        } else {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("'map' expects a closure fn({:?}) -> U, found {:?}", elem_ty, arg_types[0]),
+                                "MER0102".to_string(),
+                                arguments[0].span(),
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
+                            Type::Error
+                        }
+                    } else {
+                        Type::Error
+                    };
+                    self.resolved_names.insert(span, "__builtin_array_map".to_string());
+                    Some(Type::Array(Box::new(ret_ty)))
+                }
+                "filter" => {
+                    if self.check_builtin_arity(method_name, 1, arg_types.len(), span) {
+                        if let Type::Function(params, ret) = &arg_types[0] {
+                            if params.len() != 1 || !self.types_compatible(elem_ty, &params[0]) || !self.types_compatible(&Type::Bool, ret) {
+                                self.diagnostics.push(Diagnostic::new(
+                                    format!("Type mismatch in 'filter' closure: expected fn({:?}) -> Bool, found {:?}", elem_ty, arg_types[0]),
+                                    "MER0102".to_string(),
+                                    arguments[0].span(),
+                                    DiagnosticCategory::Type,
+                                    None,
+                                ));
+                            }
+                        } else {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("'filter' expects a closure fn({:?}) -> Bool, found {:?}", elem_ty, arg_types[0]),
+                                "MER0102".to_string(),
+                                arguments[0].span(),
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
+                        }
+                    }
+                    self.resolved_names.insert(span, "__builtin_array_filter".to_string());
+                    Some(Type::Array(elem_ty.clone()))
+                }
+                _ => None,
+            },
+            Type::Int => match method_name {
+                "to_string" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "int_to_string".to_string());
+                    Some(Type::String)
+                }
+                _ => None,
+            },
+            Type::Number => match method_name {
+                "to_string" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "number_to_string".to_string());
+                    Some(Type::String)
+                }
+                _ => None,
+            },
+            Type::Bool => match method_name {
+                "to_string" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "bool_to_string".to_string());
+                    Some(Type::String)
+                }
                 _ => None,
             },
             Type::String => match method_name {
+                "to_string" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "string_to_string".to_string());
+                    Some(Type::String)
+                }
                 "len" => {
                     self.check_builtin_arity(method_name, 0, arg_types.len(), span);
                     self.resolved_names.insert(span, "string_len".to_string());
@@ -543,6 +651,11 @@ impl SemanticAnalyzer {
                 self.resolve_type(err, span);
             }
             Type::Array(inner) => self.resolve_type(inner, span),
+            Type::Tuple(elems) => {
+                for e in elems.iter_mut() {
+                    self.resolve_type(e, span);
+                }
+            }
             Type::RawPointer(inner, _) => self.resolve_type(inner, span),
             _ => {}
         }
@@ -874,6 +987,50 @@ impl SemanticAnalyzer {
                 };
 
                 self.declare_variable(name.clone(), final_type, *mutable, *span);
+            }
+            Stmt::LetTuple { names, type_annotation, initializer, span } => {
+                let init_type = self.analyze_expression(initializer);
+                let mut resolved_type = type_annotation.clone();
+                if let Some(t) = &mut resolved_type {
+                    self.resolve_type(t, *span);
+                }
+                let final_type = if let Some(annotated_type) = &resolved_type {
+                    if !self.types_compatible(annotated_type, &init_type) {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Type mismatch in tuple destructuring: expected {:?}, found {:?}", annotated_type, init_type),
+                            "MER0102".to_string(),
+                            initializer.span(),
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    }
+                    annotated_type.clone()
+                } else {
+                    init_type
+                };
+                if let Type::Tuple(elem_tys) = final_type {
+                    if elem_tys.len() != names.len() {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Tuple destructuring expected {} elements, found {}", elem_tys.len(), names.len()),
+                            "MER0102".to_string(),
+                            *span,
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    } else {
+                        for (n, ty) in names.iter().zip(elem_tys) {
+                            self.declare_variable(n.clone(), ty, false, *span);
+                        }
+                    }
+                } else if final_type != Type::Error {
+                    self.diagnostics.push(Diagnostic::new(
+                        format!("Cannot destructure non-tuple type {:?}", final_type),
+                        "MER0102".to_string(),
+                        *span,
+                        DiagnosticCategory::Type,
+                        None,
+                    ));
+                }
             }
             Stmt::Print(expr, _) => {
                 self.analyze_expression(expr);
@@ -1496,8 +1653,10 @@ impl SemanticAnalyzer {
                         self.index.usages.insert(*callee_span, signature.span);
                         let unsafe_funcs = [
                             "process_output", "process_spawn", "tcp_bind", "tcp_accept", "tcp_read", "tcp_write",
+                            "http_get", "http_post",
                             "file_write", "file_append", "file_delete", "file_exists", "read_file", "read_dir",
-                            "dlopen", "dlsym", "dlcall"
+                            "sqlite_open", "sqlite_exec", "sqlite_query",
+                            "dlopen", "dlsym", "dlcall", "py_eval", "py_call"
                         ];
                         
                         if (signature.is_extern || unsafe_funcs.contains(&name.as_str())) && !self.in_unsafe_block {
@@ -1511,10 +1670,10 @@ impl SemanticAnalyzer {
                         }
                         
                         // Capability checks
-                        let needs_net = ["tcp_bind", "tcp_accept", "tcp_read", "tcp_write"];
-                        let needs_fs = ["file_write", "file_append", "file_delete", "file_exists", "read_file", "read_dir"];
+                        let needs_net = ["tcp_bind", "tcp_accept", "tcp_read", "tcp_write", "http_get", "http_post"];
+                        let needs_fs = ["file_write", "file_append", "file_delete", "file_exists", "read_file", "read_dir", "sqlite_open", "sqlite_exec", "sqlite_query"];
                         let needs_run = ["process_output", "process_spawn"];
-                        let needs_ffi = ["dlopen", "dlsym", "dlcall"];
+                        let needs_ffi = ["dlopen", "dlsym", "dlcall", "py_eval", "py_call"];
                         
                         let has_all = self.capabilities.contains("--allow-all");
                         
@@ -2059,6 +2218,40 @@ impl SemanticAnalyzer {
             Expr::Error(_) => {
                 Type::Error
             },
+            Expr::TupleInit { elements, .. } => {
+                let tys: Vec<Type> = elements.iter().map(|e| self.analyze_expression(e)).collect();
+                if tys.is_empty() { Type::Unit } else { Type::Tuple(tys) }
+            }
+            Expr::TupleIndex { object, index, span } => {
+                let obj_ty = self.analyze_expression(object);
+                match obj_ty {
+                    Type::Tuple(elems) => {
+                        if *index < elems.len() {
+                            elems[*index].clone()
+                        } else {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Tuple index {} out of bounds for tuple of length {}", index, elems.len()),
+                                "MER0102".to_string(),
+                                *span,
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
+                            Type::Error
+                        }
+                    }
+                    Type::Error | Type::Unknown => Type::Error,
+                    other => {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Cannot tuple-index non-tuple type {:?}", other),
+                            "MER0102".to_string(),
+                            *span,
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                        Type::Error
+                    }
+                }
+            }
             Expr::UnsafeBlock { statements, span: _ } => {
                 let prev_unsafe = self.in_unsafe_block;
                 self.in_unsafe_block = true;

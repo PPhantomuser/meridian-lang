@@ -97,6 +97,83 @@ impl PartialEq for Value {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepMode {
+    Continue,
+    StepIn,
+    StepOver(usize),
+    StepOut(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct DebugState {
+    pub breakpoints: HashSet<usize>,
+    pub line_starts: Vec<usize>,
+    pub step_mode: StepMode,
+    pub last_paused_line: Option<usize>,
+}
+
+impl DebugState {
+    pub fn compute_line_starts(src: &str) -> Vec<usize> {
+        let mut starts = vec![0];
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        starts
+    }
+
+    pub fn offset_to_line(&self, offset: usize) -> usize {
+        if self.line_starts.is_empty() {
+            return 0;
+        }
+        match self.line_starts.binary_search(&offset) {
+            Ok(idx) => idx + 1,
+            Err(idx) => idx,
+        }
+    }
+
+    fn pause_reason(&self, line: usize, frame_depth: usize) -> Option<&'static str> {
+        if line == 0 || self.last_paused_line == Some(line) {
+            return None;
+        }
+        match self.step_mode {
+            StepMode::Continue => {
+                if self.breakpoints.contains(&line) {
+                    Some("breakpoint")
+                } else {
+                    None
+                }
+            }
+            StepMode::StepIn => Some("step"),
+            StepMode::StepOver(target) if frame_depth <= target => Some("step"),
+            StepMode::StepOut(target) if frame_depth < target => Some("step"),
+            _ => {
+                if self.breakpoints.contains(&line) {
+                    Some("breakpoint")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebugStop {
+    Paused { line: usize, reason: String },
+    Completed,
+}
+
+#[derive(Debug, Clone)]
+pub struct DebugFrameInfo {
+    pub id: usize,
+    pub name: String,
+    pub line: usize,
+    pub locals: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeError {
     pub message: String,
@@ -131,6 +208,8 @@ pub struct VM {
     tasks: HashMap<usize, Task>,
     ready_queue: VecDeque<usize>,
     next_task_id: usize,
+    channels: HashMap<i64, VecDeque<Value>>,
+    next_channel_id: i64,
     
     pub coverage: HashMap<String, HashSet<usize>>,
 }
@@ -151,6 +230,8 @@ impl VM {
             tasks: HashMap::new(),
             ready_queue: VecDeque::new(),
             next_task_id: 1,
+            channels: HashMap::new(),
+            next_channel_id: 1,
             coverage: HashMap::new(),
         }
     }
@@ -162,14 +243,14 @@ impl VM {
         self.global_env.insert(name.to_string(), Value::NativeFunction(idx));
     }
 
-    pub fn run(&mut self, program_ir: &ProgramIR) -> Result<(), RuntimeError> {
+    pub fn init_debug(&mut self, program_ir: &ProgramIR) {
         self.functions = program_ir.functions.clone();
         self.extern_functions = program_ir.extern_functions.clone();
         self.tasks.clear();
         self.ready_queue.clear();
         self.coverage.clear();
         self.next_task_id = 1;
-        
+
         let main_task = Task {
             id: 0,
             frames: vec![CallFrame {
@@ -183,10 +264,53 @@ impl VM {
             result: None,
             waiting_on: None,
         };
-        
+
         self.tasks.insert(0, main_task);
         self.ready_queue.push_back(0);
+    }
 
+    pub fn debug_frames(&self, dbg: &DebugState) -> Vec<DebugFrameInfo> {
+        let task_id = match self.ready_queue.front().copied() {
+            Some(id) => id,
+            None => return Vec::new(),
+        };
+        let task = match self.tasks.get(&task_id) {
+            Some(t) => t,
+            None => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for (idx, frame) in task.frames.iter().rev().enumerate() {
+            let off = frame.chunk.byte_offsets.get(frame.ip).copied().unwrap_or(0);
+            let line = dbg.offset_to_line(off);
+            let mut locals = Vec::new();
+            for (name, reg) in &frame.chunk.local_names {
+                let abs_reg = frame.base_register + *reg;
+                if let Some(val) = task.registers.get(abs_reg) {
+                    if !matches!(val, Value::Null) {
+                        locals.push((name.clone(), format!("{}", val)));
+                    }
+                }
+            }
+            out.push(DebugFrameInfo {
+                id: idx + 1,
+                name: frame.function_name.clone(),
+                line,
+                locals,
+            });
+        }
+        out
+    }
+
+    pub fn debug_frame_depth(&self) -> usize {
+        self.ready_queue
+            .front()
+            .and_then(|id| self.tasks.get(id))
+            .map(|t| t.frames.len())
+            .unwrap_or(0)
+    }
+
+    pub fn run(&mut self, program_ir: &ProgramIR) -> Result<(), RuntimeError> {
+        self.init_debug(program_ir);
         self.execute()
     }
 
@@ -228,6 +352,10 @@ impl VM {
     }
 
     fn execute(&mut self) -> Result<(), RuntimeError> {
+        self.execute_with_debug(None).map(|_| ())
+    }
+
+    pub fn execute_with_debug(&mut self, mut debug: Option<&mut DebugState>) -> Result<DebugStop, RuntimeError> {
         while let Some(task_id) = self.ready_queue.pop_front() {
             let mut task = match self.tasks.remove(&task_id) {
                 Some(t) => t,
@@ -265,7 +393,22 @@ impl VM {
             while let Some(mut frame) = task.frames.pop() {
                 let mut try_return_val = None;
                 while frame.ip < frame.chunk.instructions.len() {
-                    
+                    if let Some(dbg) = debug.as_deref_mut() {
+                        let off = frame.chunk.byte_offsets.get(frame.ip).copied().unwrap_or(0);
+                        let line = dbg.offset_to_line(off);
+                        let depth = task.frames.len() + 1;
+                        if let Some(reason) = dbg.pause_reason(line, depth) {
+                            dbg.last_paused_line = Some(line);
+                            task.frames.push(frame);
+                            self.tasks.insert(task_id, task);
+                            self.ready_queue.push_front(task_id);
+                            return Ok(DebugStop::Paused {
+                                line,
+                                reason: reason.to_string(),
+                            });
+                        }
+                    }
+
                     // Code coverage tracking
                     self.coverage
                         .entry(frame.function_name.clone())
@@ -535,7 +678,76 @@ impl VM {
                             println!("{}", &task.registers[base + src]);
                         }
                         Opcode::Call(dest, ref name, arg_start, arg_count) => {
-                            if let Some(Value::NativeFunction(func_id)) = self.global_env.get(name) {
+                            if name == "channel_new" {
+                                let id = self.next_channel_id;
+                                self.next_channel_id += 1;
+                                self.channels.insert(id, VecDeque::new());
+                                task.registers[base + dest] = Value::Int(id);
+                            } else if name == "send" && arg_count >= 2 {
+                                if let Value::Int(ch_id) = task.registers[base + arg_start] {
+                                    let val = task.registers[base + arg_start + 1].clone();
+                                    if let Some(q) = self.channels.get_mut(&ch_id) {
+                                        q.push_back(val);
+                                    }
+                                    task.registers[base + dest] = Value::Int(0);
+                                } else {
+                                    return Err(RuntimeError {
+                                        message: "send expects Int channel handle".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                            } else if name == "recv" && arg_count >= 1 {
+                                if let Value::Int(ch_id) = task.registers[base + arg_start] {
+                                    if let Some(val) = self.channels.get_mut(&ch_id).and_then(|q| q.pop_front()) {
+                                        task.registers[base + dest] = val;
+                                    } else if self.ready_queue.is_empty() {
+                                        return Err(RuntimeError {
+                                            message: "recv on empty channel with no active sender tasks".to_string(),
+                                            stack_trace: self.generate_stack_trace(&task, &frame),
+                                        });
+                                    } else {
+                                        frame.ip -= 1;
+                                        task.frames.push(frame.clone());
+                                        yielded = true;
+                                        break;
+                                    }
+                                } else {
+                                    return Err(RuntimeError {
+                                        message: "recv expects Int channel handle".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                            } else if name == "spawn_thread" && arg_count >= 1 {
+                                let closure_val = task.registers[base + arg_start].clone();
+                                if let Value::Closure(ref fn_name, _) = closure_val {
+                                    if let Some((func_chunk, _, _)) = self.functions.get(fn_name).cloned() {
+                                        let new_task_id = self.spawn_task(fn_name.clone(), func_chunk, &[closure_val]);
+                                        task.registers[base + dest] = Value::Int(new_task_id as i64);
+                                    } else {
+                                        return Err(RuntimeError {
+                                            message: format!("spawn_thread closure '{}' not found", fn_name),
+                                            stack_trace: self.generate_stack_trace(&task, &frame),
+                                        });
+                                    }
+                                } else {
+                                    return Err(RuntimeError {
+                                        message: "spawn_thread expects a closure".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                            } else if name == "thread_join" && arg_count >= 1 {
+                                if let Value::Int(wait_id) = task.registers[base + arg_start] {
+                                    task.waiting_on = Some((wait_id as usize, base + dest));
+                                    task.frames.push(frame.clone());
+                                    yielded = true;
+                                    break;
+                                } else {
+                                    return Err(RuntimeError {
+                                        message: "thread_join expects Int thread handle".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                            } else if let Some(Value::NativeFunction(func_id)) = self.global_env.get(name) {
                                 let mut args = Vec::new();
                                 for j in 0..arg_count {
                                     args.push(task.registers[base + arg_start + j].clone());
@@ -845,14 +1057,14 @@ impl VM {
                 self.ready_queue.push_back(task_id);
             } else {
                 if task.id == 0 {
-                    return Ok(());
+                    return Ok(DebugStop::Completed);
                 } else {
                     self.tasks.insert(task_id, task);
                 }
             }
         }
         
-        Ok(())
+        Ok(DebugStop::Completed)
     }
 }
 
@@ -881,7 +1093,7 @@ mod tests {
     use super::*;
 
     fn make_chunk(constants: Vec<ConstValue>, instructions: Vec<Opcode>) -> Chunk {
-        Chunk { constants, instructions }
+        Chunk { constants, instructions, ..Default::default() }
     }
 
     #[test]

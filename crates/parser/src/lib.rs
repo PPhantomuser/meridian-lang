@@ -1232,6 +1232,58 @@ impl<'a> Parser<'a> {
             false
         };
 
+        if self.current_token.kind == TokenKind::LParen && !mutable {
+            self.advance(); // consume (
+            let mut names = Vec::new();
+            while self.current_token.kind != TokenKind::RParen && self.current_token.kind != TokenKind::EOF {
+                if let TokenKind::Identifier(n) = &self.current_token.kind {
+                    names.push(n.clone());
+                    self.advance();
+                } else {
+                    self.diagnostics.push(Diagnostic::new(
+                        "Expected identifier in tuple destructuring".to_string(),
+                        "MER0010".to_string(),
+                        self.current_token.span,
+                        DiagnosticCategory::Syntax,
+                        None,
+                    ));
+                    return None;
+                }
+                if self.current_token.kind == TokenKind::Comma {
+                    self.advance();
+                } else if self.current_token.kind != TokenKind::RParen {
+                    return None;
+                }
+            }
+            if self.current_token.kind != TokenKind::RParen {
+                return None;
+            }
+            self.advance(); // consume )
+            let mut type_annotation = None;
+            if self.current_token.kind == TokenKind::Colon {
+                self.advance();
+                type_annotation = Some(self.parse_type_annotation()?);
+            }
+            if self.current_token.kind != TokenKind::Equal {
+                return None;
+            }
+            self.advance(); // consume =
+            let initializer = self.parse_expression(0)?;
+            let end_span = if self.current_token.kind == TokenKind::Semicolon {
+                let s = self.current_token.span;
+                self.advance();
+                s
+            } else {
+                initializer.span()
+            };
+            return Some(Stmt::LetTuple {
+                names,
+                type_annotation,
+                initializer,
+                span: Span::new(start_span.start, end_span.end),
+            });
+        }
+
         let name = match &self.current_token.kind {
             TokenKind::Identifier(name) => name.clone(),
             _ => {
@@ -1355,6 +1407,29 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_annotation(&mut self) -> Option<Type> {
+        if self.current_token.kind == TokenKind::LParen {
+            self.advance(); // consume (
+            let mut elem_types = Vec::new();
+            while self.current_token.kind != TokenKind::RParen && self.current_token.kind != TokenKind::EOF {
+                elem_types.push(self.parse_type_annotation()?);
+                if self.current_token.kind == TokenKind::Comma {
+                    self.advance();
+                } else if self.current_token.kind != TokenKind::RParen {
+                    return None;
+                }
+            }
+            if self.current_token.kind != TokenKind::RParen {
+                return None;
+            }
+            self.advance(); // consume )
+            return Some(if elem_types.is_empty() {
+                Type::Unit
+            } else if elem_types.len() == 1 {
+                elem_types.remove(0)
+            } else {
+                Type::Tuple(elem_types)
+            });
+        }
         if self.current_token.kind == TokenKind::Fn {
             self.advance(); // consume fn
             if self.current_token.kind != TokenKind::LParen {
@@ -1860,6 +1935,12 @@ impl<'a> Parser<'a> {
                 self.advance();
                 expr
             }
+            TokenKind::FString(ref raw) => {
+                let raw_str = raw.clone();
+                let span = self.current_token.span;
+                self.advance();
+                self.parse_fstring_parts(&raw_str, span)?
+            }
             TokenKind::True => {
                 let expr = Expr::Bool(true, self.current_token.span);
                 self.advance();
@@ -2096,20 +2177,56 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => {
                 let start_span = self.current_token.span;
                 self.advance();
-                let expr = self.parse_expression(0)?;
-                if self.current_token.kind != TokenKind::RParen {
-                    self.diagnostics.push(Diagnostic::new(
-                        "Expected ')' after grouped expression".to_string(),
-                        "MER0036".to_string(),
-                        self.current_token.span,
-                        DiagnosticCategory::Syntax,
-                        None,
-                    ));
-                    return None;
+                if self.current_token.kind == TokenKind::RParen {
+                    let end_span = self.current_token.span;
+                    self.advance();
+                    Expr::TupleInit {
+                        elements: Vec::new(),
+                        span: Span::new(start_span.start, end_span.end),
+                    }
+                } else {
+                    let first = self.parse_expression(0)?;
+                    if self.current_token.kind == TokenKind::Comma {
+                        let mut elements = vec![first];
+                        while self.current_token.kind == TokenKind::Comma {
+                            self.advance();
+                            if self.current_token.kind == TokenKind::RParen {
+                                break;
+                            }
+                            elements.push(self.parse_expression(0)?);
+                        }
+                        if self.current_token.kind != TokenKind::RParen {
+                            self.diagnostics.push(Diagnostic::new(
+                                "Expected ')' after tuple expression".to_string(),
+                                "MER0036".to_string(),
+                                self.current_token.span,
+                                DiagnosticCategory::Syntax,
+                                None,
+                            ));
+                            return None;
+                        }
+                        let end_span = self.current_token.span;
+                        self.advance();
+                        Expr::TupleInit {
+                            elements,
+                            span: Span::new(start_span.start, end_span.end),
+                        }
+                    } else {
+                        if self.current_token.kind != TokenKind::RParen {
+                            self.diagnostics.push(Diagnostic::new(
+                                "Expected ')' after grouped expression".to_string(),
+                                "MER0036".to_string(),
+                                self.current_token.span,
+                                DiagnosticCategory::Syntax,
+                                None,
+                            ));
+                            return None;
+                        }
+                        let end_span = self.current_token.span;
+                        self.advance();
+                        Expr::Group(Box::new(first), Span::new(start_span.start, end_span.end))
+                    }
                 }
-                let end_span = self.current_token.span;
-                self.advance();
-                Expr::Group(Box::new(expr), Span::new(start_span.start, end_span.end))
             }
             _ => {
                 self.diagnostics.push(Diagnostic::new(
@@ -2205,6 +2322,19 @@ impl<'a> Parser<'a> {
                     };
                 } else {
                     self.advance(); // consume .
+                    if let TokenKind::Int(tuple_idx) = self.current_token.kind {
+                        if tuple_idx >= 0 {
+                            let end_span = self.current_token.span;
+                            self.advance();
+                            let span = Span::new(left.span().start, end_span.end);
+                            left = Expr::TupleIndex {
+                                object: Box::new(left),
+                                index: tuple_idx as usize,
+                                span,
+                            };
+                            continue;
+                        }
+                    }
                     if let TokenKind::Identifier(method_name) = &self.current_token.kind {
                         let method_name = method_name.clone();
                         self.advance(); // consume ident
@@ -2596,6 +2726,78 @@ impl<'a> Parser<'a> {
         self.advance(); // consume }
 
         Some(Expr::Block(statements, Span::new(start_span.start, end_span.end)))
+    }
+
+    fn parse_fstring_parts(&mut self, raw: &str, span: Span) -> Option<Expr> {
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut lit = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '{' {
+                if !lit.is_empty() {
+                    parts.push(Expr::String(std::mem::take(&mut lit), span));
+                }
+                i += 1;
+                let mut depth = 1usize;
+                let mut expr_src = String::new();
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == '{' {
+                        depth += 1;
+                    } else if chars[i] == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    expr_src.push(chars[i]);
+                    i += 1;
+                }
+                if depth != 0 || expr_src.trim().is_empty() {
+                    self.diagnostics.push(Diagnostic::new(
+                        "Invalid interpolation '{...}' in f-string".to_string(),
+                        "MER0096".to_string(),
+                        span,
+                        DiagnosticCategory::Syntax,
+                        None,
+                    ));
+                    return None;
+                }
+                let mut sub_parser = Parser::new(Lexer::new(&expr_src));
+                let inner_expr = sub_parser.parse_expression(0)?;
+                if !sub_parser.diagnostics.is_empty() {
+                    self.diagnostics.extend(sub_parser.diagnostics);
+                    return None;
+                }
+                let part_idx = parts.len();
+                let call_span = Span::new(span.start + part_idx, span.start + part_idx + 1);
+                parts.push(Expr::MethodCall {
+                    object: Box::new(inner_expr),
+                    method_name: "to_string".to_string(),
+                    arguments: Vec::new(),
+                    span: call_span,
+                });
+            } else {
+                lit.push(chars[i]);
+                i += 1;
+            }
+        }
+        if !lit.is_empty() || parts.is_empty() {
+            let lit_idx = parts.len();
+            parts.push(Expr::String(lit, Span::new(span.start + lit_idx, span.start + lit_idx + 1)));
+        }
+        let mut acc = parts.remove(0);
+        for (idx, p) in parts.into_iter().enumerate() {
+            let bin_span = Span::new(span.start + 1000 + idx, span.start + 1000 + idx + 1);
+            acc = Expr::Binary {
+                left: Box::new(acc),
+                operator: BinaryOperator::Add,
+                right: Box::new(p),
+                span: bin_span,
+            };
+        }
+        Some(acc)
     }
 
     fn peek_precedence(&self) -> u8 {

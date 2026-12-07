@@ -1,0 +1,21 @@
+==================
+Functions and Let
+==================
+
+fn add(a: Int, b: Int) -> Int {
+    let sum = a + b;
+    return sum;
+}
+
+---
+
+(source_file
+  (function_definition
+    (identifier)
+    (parameter_list
+      (parameter (identifier) (type (type_identifier)))
+      (parameter (identifier) (type (type_identifier))))
+    (type (type_identifier))
+    (block
+      (statement (let_statement (identifier) (expression (binary_expression (expression (identifier)) (expression (identifier))))))
+      (statement (return_statement (expression (identifier)))))))

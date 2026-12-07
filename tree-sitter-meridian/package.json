@@ -1,0 +1,23 @@
+{
+  "name": "tree-sitter-meridian",
+  "version": "0.3.1",
+  "description": "Tree-sitter grammar for the Meridian programming language (.mer)",
+  "license": "MIT",
+  "main": "bindings/node",
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "meridian"
+  ],
+  "tree-sitter": [
+    {
+      "scope": "source.meridian",
+      "file-types": [
+        "mer",
+        "mr"
+      ],
+      "highlights": "queries/highlights.scm"
+    }
+  ]
+}
