@@ -25,7 +25,7 @@ jobs:
             target: aarch64-apple-darwin
             binary_name: meridian
             asset_name: meridian-mac-arm64
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             binary_name: meridian
             asset_name: meridian-mac-x86_64
