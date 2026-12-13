@@ -124,7 +124,14 @@ fn test_aot_vm_parity() {
 
 #[test]
 fn test_phase6_ergonomics_vm_and_aot_parity() {
-    let src = r#"
+    let c_lib = if cfg!(target_os = "macos") {
+        "/usr/lib/libSystem.B.dylib"
+    } else if cfg!(target_os = "windows") {
+        "ucrtbase.dll"
+    } else {
+        "libc.so.6"
+    };
+    let src_template = r#"
 fn apply(f: fn(Int) -> Int, x: Int) -> Int {
     f(x)
 }
@@ -166,6 +173,7 @@ fn main() {
     print(apply(add_offset, 7));
 }
 "#;
+    let src = src_template.replace("__C_LIB__", c_lib);
     let tmp_dir = std::env::temp_dir();
     let mer_path = tmp_dir.join("phase6_ergonomics_test.mer");
     let exe_path = mer_path.with_extension("");
@@ -186,7 +194,14 @@ fn main() {
 
 #[test]
 fn test_phase7_std_libraries_vm_and_aot_parity() {
-    let src = r#"
+    let c_lib = if cfg!(target_os = "macos") {
+        "/usr/lib/libSystem.B.dylib"
+    } else if cfg!(target_os = "windows") {
+        "ucrtbase.dll"
+    } else {
+        "libc.so.6"
+    };
+    let src_template = r#"
 fn main() {
     // meridian-std style
     assert_eq(string_trim("  meridian  "), "meridian");
@@ -219,6 +234,7 @@ fn main() {
     print("std-aot-ok");
 }
 "#;
+    let src = src_template.replace("__C_LIB__", c_lib);
     let tmp_dir = std::env::temp_dir();
     let mer_path = tmp_dir.join("phase7_std_parity_test.mer");
     let exe_path = mer_path.with_extension("");
@@ -238,7 +254,14 @@ fn main() {
 
 #[test]
 fn test_phase10_tuples_fstrings_map_filter_async_aot_parity() {
-    let src = r#"
+    let c_lib = if cfg!(target_os = "macos") {
+        "/usr/lib/libSystem.B.dylib"
+    } else if cfg!(target_os = "windows") {
+        "ucrtbase.dll"
+    } else {
+        "libc.so.6"
+    };
+    let src_template = r#"
 async fn compute(n: Int) -> Future<Int> {
     n * 2
 }
@@ -263,6 +286,7 @@ fn main() {
     print(ans);
 }
 "#;
+    let src = src_template.replace("__C_LIB__", c_lib);
     let tmp_dir = std::env::temp_dir();
     let mer_path = tmp_dir.join("phase10_parity_test.mer");
     let exe_path = mer_path.with_extension("");
@@ -282,7 +306,14 @@ fn main() {
 
 #[test]
 fn test_phase11_crypto_sqlite_ffi_vm_aot_parity() {
-    let src = r#"
+    let c_lib = if cfg!(target_os = "macos") {
+        "/usr/lib/libSystem.B.dylib"
+    } else if cfg!(target_os = "windows") {
+        "ucrtbase.dll"
+    } else {
+        "libc.so.6"
+    };
+    let src_template = r#"
 fn run_phase11() -> Result<Int, String> {
     let digest = sha256("abc");
     print(digest);
@@ -296,7 +327,7 @@ fn run_phase11() -> Result<Int, String> {
     let rows = unsafe { sqlite_query(db, "SELECT id, name FROM items;")? };
     print(rows);
 
-    let lib = unsafe { dlopen("/usr/lib/libSystem.B.dylib")? };
+    let lib = unsafe { dlopen("__C_LIB__")? };
     match unsafe { dlsym(lib, "strlen", "str->i64") } {
         Option::Some(f) => {
             let q: VecDeque = vecdeque_new();
@@ -319,6 +350,7 @@ fn main() {
     }
 }
 "#;
+    let src = src_template.replace("__C_LIB__", c_lib);
     let tmp_dir = std::env::temp_dir();
     let mer_path = tmp_dir.join("phase11_parity_test.mer");
     let exe_path = mer_path.with_extension("");
@@ -352,7 +384,14 @@ fn main() {
 
 #[test]
 fn test_phase13_threads_and_channels_vm_aot_parity() {
-    let src = r#"
+    let c_lib = if cfg!(target_os = "macos") {
+        "/usr/lib/libSystem.B.dylib"
+    } else if cfg!(target_os = "windows") {
+        "ucrtbase.dll"
+    } else {
+        "libc.so.6"
+    };
+    let src_template = r#"
 fn main() {
     let ch = channel_new();
     let t = spawn_thread(|| -> Int {
@@ -364,6 +403,7 @@ fn main() {
     print(msg + joined);
 }
 "#;
+    let src = src_template.replace("__C_LIB__", c_lib);
     let tmp_dir = std::env::temp_dir();
     let mer_path = tmp_dir.join("phase13_parity_test.mer");
     let exe_path = mer_path.with_extension("");
@@ -396,7 +436,14 @@ fn main() {
 
 #[test]
 fn test_phase14_py_regex_time_vm_aot_parity() {
-    let src = r#"
+    let c_lib = if cfg!(target_os = "macos") {
+        "/usr/lib/libSystem.B.dylib"
+    } else if cfg!(target_os = "windows") {
+        "ucrtbase.dll"
+    } else {
+        "libc.so.6"
+    };
+    let src_template = r#"
 fn run_phase14() -> Result<Int, String> {
     let ok = regex_match("^[a-z]+-\\d{3}$", "meridian-031");
     print(ok);
@@ -427,6 +474,7 @@ fn main() {
     }
 }
 "#;
+    let src = src_template.replace("__C_LIB__", c_lib);
     let tmp_dir = std::env::temp_dir();
     let mer_path = tmp_dir.join("phase14_parity_test.mer");
     let exe_path = mer_path.with_extension("");
@@ -462,7 +510,14 @@ fn main() {
 
 #[test]
 fn test_phase15_wasm32_target_and_node_execution() {
-    let src = r#"
+    let c_lib = if cfg!(target_os = "macos") {
+        "/usr/lib/libSystem.B.dylib"
+    } else if cfg!(target_os = "windows") {
+        "ucrtbase.dll"
+    } else {
+        "libc.so.6"
+    };
+    let src_template = r#"
 fn fib(n: Int) -> Int {
     if n <= 1 {
         return n;
@@ -482,6 +537,7 @@ fn main() {
     print("wasm-ok");
 }
 "#;
+    let src = src_template.replace("__C_LIB__", c_lib);
     let tmp_dir = std::env::temp_dir();
     let mer_path = tmp_dir.join("phase15_wasm_test.mer");
     let wasm_path = mer_path.with_extension("wasm");
