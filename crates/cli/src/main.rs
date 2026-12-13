@@ -106,6 +106,11 @@ enum Commands {
 
 #[derive(Subcommand)]
 pub enum PkgCommands {
+    Add {
+        name: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
     Fetch,
     Search { name: String },
     Login {
@@ -325,6 +330,65 @@ fn main() {
         }
         Commands::Pkg { cmd } => {
             match cmd {
+                PkgCommands::Add { name, version } => {
+                    if !resolver::registry::is_valid_package_name(name) {
+                        eprintln!("Error: Invalid package name '{}'", name);
+                        std::process::exit(1);
+                    }
+                    let current_dir = std::env::current_dir().unwrap();
+                    let toml_path = current_dir.join("Meridian.toml");
+                    if !toml_path.exists() {
+                        eprintln!("Error: Meridian.toml not found in current directory. Run `meridian new <name>` first.");
+                        std::process::exit(1);
+                    }
+                    let known_std = [
+                        "meridian-std", "meridian-agent", "meridian-web", "meridian-cli",
+                        "meridian-ffi", "meridian-core", "meridian-math", "meridian-py",
+                        "meridian-crypto", "meridian-http", "meridian-db", "meridian-thread",
+                        "meridian-regex", "meridian-time",
+                    ];
+                    let ver_spec = if let Some(v) = version {
+                        v.clone()
+                    } else if let Some(index) = resolver::registry::get_package_index(name) {
+                        index.versions.first().map(|v| v.version.clone()).unwrap_or_else(|| "0.2.2".to_string())
+                    } else if known_std.contains(&name.as_str()) {
+                        "0.2.2".to_string()
+                    } else {
+                        eprintln!("Error: Package '{}' not found in registry or standard package catalog.", name);
+                        std::process::exit(1);
+                    };
+
+                    let mut toml_str = fs::read_to_string(&toml_path).unwrap();
+                    let dep_line = format!("{} = \"{}\"", name, ver_spec);
+                    if toml_str.contains(&format!("{} =", name)) {
+                        println!("Package '{}' is already listed in Meridian.toml.", name);
+                    } else if toml_str.contains("[dependencies]") {
+                        toml_str.push_str(&format!("\n{}\n", dep_line));
+                        fs::write(&toml_path, &toml_str).unwrap();
+                        println!("Added {} to Meridian.toml", dep_line);
+                    } else {
+                        toml_str.push_str(&format!("\n[dependencies]\n{}\n", dep_line));
+                        fs::write(&toml_path, &toml_str).unwrap();
+                        println!("Added [dependencies] and {} to Meridian.toml", dep_line);
+                    }
+
+                    if known_std.contains(&name.as_str()) {
+                        println!("Resolved standard package '{}' ({}).", name, ver_spec);
+                    } else {
+                        let manifest: resolver::manifest::MeridianManifest = toml::from_str(&toml_str).unwrap_or_else(|e| {
+                            eprintln!("Failed to parse Meridian.toml: {}", e);
+                            std::process::exit(1);
+                        });
+                        let result = resolver::solve(&current_dir, &manifest, false);
+                        if !result.diagnostics.is_empty() {
+                            for diag in &result.diagnostics {
+                                eprintln!("{}", serde_json::to_string_pretty(diag).unwrap());
+                            }
+                            std::process::exit(1);
+                        }
+                        println!("Fetched '{}' ({}) successfully.", name, ver_spec);
+                    }
+                }
                 PkgCommands::Fetch => {
                     let current_dir = std::env::current_dir().unwrap();
                     let toml_path = current_dir.join("Meridian.toml");
@@ -539,22 +603,39 @@ fn main() {
                 let c_runtime_path = entry_file.with_file_name("meridian_runtime.c");
                 fs::write(&obj_path, object_bytes).unwrap();
 
-                let runtime_lib = std::env::current_exe().ok().and_then(|exe| {
-                    let dir = exe.parent()?;
+                let runtime_lib = {
                     let lib_names: &[&str] = if cfg!(target_os = "windows") {
                         &["meridian_runtime.lib", "libmeridian_runtime.a"]
                     } else {
                         &["libmeridian_runtime.a"]
                     };
                     let mut candidates = Vec::new();
-                    for name in lib_names {
-                        candidates.push(dir.join(name));
-                        if let Some(parent) = dir.parent() {
-                            candidates.push(parent.join(name));
+                    if let Ok(exe) = std::env::current_exe() {
+                        if let Some(dir) = exe.parent() {
+                            for name in lib_names {
+                                candidates.push(dir.join(name));
+                                if let Some(parent) = dir.parent() {
+                                    candidates.push(parent.join(name));
+                                    candidates.push(parent.join("lib").join(name));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                        let home_path = PathBuf::from(home);
+                        for name in lib_names {
+                            candidates.push(home_path.join(".meridian").join("lib").join(name));
+                            candidates.push(home_path.join(".meridian").join("bin").join(name));
+                        }
+                    }
+                    if !cfg!(target_os = "windows") {
+                        for name in lib_names {
+                            candidates.push(PathBuf::from("/usr/local/lib/meridian").join(name));
+                            candidates.push(PathBuf::from("/usr/local/lib").join(name));
                         }
                     }
                     candidates.into_iter().find(|p| p.is_file())
-                });
+                };
 
                 if runtime_lib.is_some() {
                     let entry_c = r#"
@@ -569,9 +650,63 @@ int main(int argc, char** argv) {
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+static uint64_t g_meridian_caps = 0;
+
+void meridian_set_caps(uint64_t caps) {
+    g_meridian_caps = caps;
+}
 
 void* meridian_alloc(size_t size) {
     return calloc(1, size > 0 ? size : 1);
+}
+
+char* meridian_string_concat(const char* a, const char* b) {
+    const char* sa = a ? a : "";
+    const char* sb = b ? b : "";
+    size_t la = strlen(sa);
+    size_t lb = strlen(sb);
+    char* out = (char*)meridian_alloc(la + lb + 1);
+    if (out) {
+        memcpy(out, sa, la);
+        memcpy(out + la, sb, lb);
+        out[la + lb] = '\0';
+    }
+    return out;
+}
+
+char* meridian_string_to_string(const char* s) {
+    if (!s) {
+        char* out = (char*)meridian_alloc(1);
+        if (out) out[0] = '\0';
+        return out;
+    }
+    size_t len = strlen(s);
+    char* out = (char*)meridian_alloc(len + 1);
+    if (out) {
+        memcpy(out, s, len + 1);
+    }
+    return out;
+}
+
+void meridian_div_by_zero(void) {
+    fprintf(stderr, "RuntimeError: Division by zero\n");
+    exit(1);
+}
+
+void meridian_print_option(int64_t ptr) {
+    if (!ptr) { printf("None\n"); return; }
+    int64_t* p = (int64_t*)ptr;
+    if (p[0] == 0) printf("Some(%lld)\n", (long long)p[1]);
+    else printf("None\n");
+}
+
+void meridian_print_result(int64_t ptr) {
+    if (!ptr) { printf("Err(null)\n"); return; }
+    int64_t* p = (int64_t*)ptr;
+    if (p[0] == 0) printf("Ok(%lld)\n", (long long)p[1]);
+    else printf("Err(%s)\n", p[1] ? (const char*)p[1] : "err");
 }
 
 void print_f64(double val) {
@@ -582,11 +717,17 @@ void print_i64(int64_t val) {
     printf("%lld\n", (long long)val);
 }
 
+void print_bool(int64_t val) {
+    printf("%s\n", val ? "true" : "false");
+}
+
 void print_str(const char* val) {
-    printf("%s\n", val);
+    printf("%s\n", val ? val : "");
 }
 
 int main(int argc, char** argv) {
+    (void)argc;
+    (void)argv;
     extern int meridian_main();
     return meridian_main();
 }

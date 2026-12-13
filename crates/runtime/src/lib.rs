@@ -33,6 +33,10 @@ pub extern "C" fn meridian_set_caps(mask: u64) {
     AOT_CAPS.store(mask, Ordering::Relaxed);
 }
 
+fn meridian_has_cap(cap: u64) -> bool {
+    (AOT_CAPS.load(Ordering::Relaxed) & cap) != 0
+}
+
 /// Allocates a zero-initialized ARC-managed block and returns a pointer to its payload.
 ///
 /// # Safety
@@ -431,12 +435,22 @@ struct AotHashMap {
     map: std::collections::HashMap<String, AotJsonValue>,
 }
 
+static HASHMAP_PTRS: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+
+fn hashmap_registry() -> &'static Mutex<std::collections::HashSet<usize>> {
+    HASHMAP_PTRS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
 #[no_mangle]
 pub extern "C" fn meridian_hashmap_new() -> i64 {
     let boxed = Box::new(AotHashMap {
         map: std::collections::HashMap::new(),
     });
-    Box::into_raw(boxed) as i64
+    let ptr = Box::into_raw(boxed) as usize;
+    if let Ok(mut reg) = hashmap_registry().lock() {
+        reg.insert(ptr);
+    }
+    ptr as i64
 }
 
 /// Inserts a string value into an AOT HashMap.
@@ -523,6 +537,13 @@ pub unsafe extern "C" fn meridian_hashmap_get(map_ptr: i64, key: *const c_char) 
 pub unsafe extern "C" fn meridian_json_stringify(map_ptr: i64) -> *const c_char {
     if map_ptr == 0 {
         return alloc_c_string("null");
+    }
+    let is_map = hashmap_registry()
+        .lock()
+        .map(|reg| reg.contains(&(map_ptr as usize)))
+        .unwrap_or(false);
+    if !is_map {
+        return alloc_c_string(&map_ptr.to_string());
     }
     let hm = unsafe { &*(map_ptr as *const AotHashMap) };
     let mut out = String::from("{");
@@ -1134,6 +1155,419 @@ pub extern "C" fn meridian_time_add_days(epoch_ms: i64, days: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn meridian_time_diff_ms(a_ms: i64, b_ms: i64) -> i64 {
     a_ms.saturating_sub(b_ms)
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_div_by_zero() -> ! {
+    eprintln!("RuntimeError: Division by zero");
+    std::process::exit(1);
+}
+
+/// Prints an AOT `Option` (`{ tag, val }`).
+///
+/// # Safety
+/// `ptr` must be null or a valid pointer to an AOT `Option` enum.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_print_option(ptr: i64) {
+    if ptr == 0 {
+        println!("None");
+        return;
+    }
+    let tag = unsafe { *(ptr as *const i64) };
+    let val = unsafe { *((ptr as *const i64).add(1)) };
+    if tag == 0 {
+        println!("Some({})", val);
+    } else {
+        println!("None");
+    }
+}
+
+/// Prints an AOT `Result` (`{ tag, val }`).
+///
+/// # Safety
+/// `ptr` must be null or a valid pointer to an AOT `Result` enum.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_print_result(ptr: i64) {
+    if ptr == 0 {
+        println!("Err(null)");
+        return;
+    }
+    let tag = unsafe { *(ptr as *const i64) };
+    let val = unsafe { *((ptr as *const i64).add(1)) };
+    if tag == 0 {
+        println!("Ok({})", val);
+    } else {
+        let msg = if val != 0 && (val as usize) > 0x10000 {
+            unsafe { CStr::from_ptr(val as *const c_char) }.to_str().unwrap_or("err")
+        } else {
+            "err"
+        };
+        println!("Err({})", msg);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_math_sqrt(bits: i64) -> i64 {
+    f64::from_bits(bits as u64).sqrt().to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_math_pow(base_bits: i64, exp_bits: i64) -> i64 {
+    f64::from_bits(base_bits as u64)
+        .powf(f64::from_bits(exp_bits as u64))
+        .to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_math_floor(bits: i64) -> i64 {
+    f64::from_bits(bits as u64).floor().to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_math_ceil(bits: i64) -> i64 {
+    f64::from_bits(bits as u64).ceil().to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_hashset_new() -> i64 {
+    let boxed = Box::new(std::collections::HashSet::<String>::new());
+    Box::into_raw(boxed) as i64
+}
+
+/// Inserts a string into an AOT HashSet.
+///
+/// # Safety
+/// `set_ptr` must be from `meridian_hashset_new`; `val` must be a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_hashset_insert(set_ptr: i64, val: *const c_char) -> i64 {
+    if set_ptr == 0 || val.is_null() {
+        return 0;
+    }
+    let hs = unsafe { &mut *(set_ptr as *mut std::collections::HashSet<String>) };
+    let s = unsafe { CStr::from_ptr(val) }.to_str().unwrap_or("").to_string();
+    i64::from(hs.insert(s))
+}
+
+/// Checks if a string is in an AOT HashSet.
+///
+/// # Safety
+/// `set_ptr` must be from `meridian_hashset_new`; `val` must be a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_hashset_contains(set_ptr: i64, val: *const c_char) -> i64 {
+    if set_ptr == 0 || val.is_null() {
+        return 0;
+    }
+    let hs = unsafe { &*(set_ptr as *const std::collections::HashSet<String>) };
+    let s = unsafe { CStr::from_ptr(val) }.to_str().unwrap_or("");
+    i64::from(hs.contains(s))
+}
+
+fn alloc_aot_array_from_i64(items: &[i64]) -> i64 {
+    let cap = items.len().max(4);
+    let data = unsafe { meridian_alloc(cap * 8) } as *mut i64;
+    for (i, v) in items.iter().enumerate() {
+        unsafe { *data.add(i) = *v };
+    }
+    let header = unsafe { meridian_alloc(24) } as *mut i64;
+    unsafe {
+        *header = data as i64;
+        *header.add(1) = items.len() as i64;
+        *header.add(2) = cap as i64;
+    }
+    header as i64
+}
+
+/// Splits `s` by `sep` and returns an AOT array of C strings.
+///
+/// # Safety
+/// `s` and `sep` must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_string_split(s: *const c_char, sep: *const c_char) -> i64 {
+    let text = if s.is_null() { "" } else { unsafe { CStr::from_ptr(s) }.to_str().unwrap_or("") };
+    let delim = if sep.is_null() { "" } else { unsafe { CStr::from_ptr(sep) }.to_str().unwrap_or("") };
+    let ptrs: Vec<i64> = text.split(delim).map(|part| alloc_c_string(part) as i64).collect();
+    alloc_aot_array_from_i64(&ptrs)
+}
+
+/// Returns substring `[start..end)` of `s`.
+///
+/// # Safety
+/// `s` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_string_substring(s: *const c_char, start: i64, end: i64) -> *const c_char {
+    let text = if s.is_null() { "" } else { unsafe { CStr::from_ptr(s) }.to_str().unwrap_or("") };
+    let chars: Vec<char> = text.chars().collect();
+    let s_idx = (start.max(0) as usize).min(chars.len());
+    let e_idx = (end.max(0) as usize).min(chars.len());
+    if s_idx >= e_idx {
+        return alloc_c_string("");
+    }
+    let sub: String = chars[s_idx..e_idx].iter().collect();
+    alloc_c_string(&sub)
+}
+
+/// Parses a flat JSON object string into an `AotHashMap` wrapped in `Result`.
+///
+/// # Safety
+/// `s` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_json_parse(s: *const c_char) -> i64 {
+    let text = if s.is_null() { "" } else { unsafe { CStr::from_ptr(s) }.to_str().unwrap_or("") }.trim();
+    if !(text.starts_with('{') && text.ends_with('}')) {
+        return result_to_enum_ptr(Err("Invalid JSON object".to_string()));
+    }
+    let map_ptr = meridian_hashmap_new();
+    let hm = unsafe { &mut *(map_ptr as *mut AotHashMap) };
+    let inner = text[1..text.len() - 1].trim();
+    if !inner.is_empty() {
+        for pair in inner.split(',') {
+            if let Some((k_raw, v_raw)) = pair.split_once(':') {
+                let k = k_raw.trim().trim_matches('"').to_string();
+                let v = v_raw.trim();
+                if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
+                    hm.map.insert(k, AotJsonValue::Str(v[1..v.len() - 1].to_string()));
+                } else if let Ok(n) = v.parse::<i64>() {
+                    hm.map.insert(k, AotJsonValue::Int(n));
+                } else {
+                    hm.map.insert(k, AotJsonValue::Str(v.to_string()));
+                }
+            }
+        }
+    }
+    result_to_enum_ptr(Ok(map_ptr))
+}
+
+/// Reads a file to a string (`Result<String, String>`), gated by `CAP_FS`.
+///
+/// # Safety
+/// `path` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_read_file(path: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_FS) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'read_file' requires --allow-fs".to_string()));
+    }
+    let p = if path.is_null() { "" } else { unsafe { CStr::from_ptr(path) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(std::fs::read_to_string(p).map(|c| alloc_c_string(&c) as i64).map_err(|e| e.to_string()))
+}
+
+/// Writes `content` to `path` (`Result<Bool, String>`), gated by `CAP_FS`.
+///
+/// # Safety
+/// `path` and `content` must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_file_write(path: *const c_char, content: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_FS) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'file_write' requires --allow-fs".to_string()));
+    }
+    let p = if path.is_null() { "" } else { unsafe { CStr::from_ptr(path) }.to_str().unwrap_or("") };
+    let c = if content.is_null() { "" } else { unsafe { CStr::from_ptr(content) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(std::fs::write(p, c).map(|_| 1).map_err(|e| e.to_string()))
+}
+
+/// Appends `content` to `path` (`Result<Bool, String>`), gated by `CAP_FS`.
+///
+/// # Safety
+/// `path` and `content` must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_file_append(path: *const c_char, content: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_FS) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'file_append' requires --allow-fs".to_string()));
+    }
+    use std::io::Write;
+    let p = if path.is_null() { "" } else { unsafe { CStr::from_ptr(path) }.to_str().unwrap_or("") };
+    let c = if content.is_null() { "" } else { unsafe { CStr::from_ptr(content) }.to_str().unwrap_or("") };
+    let res = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+        .and_then(|mut f| f.write_all(c.as_bytes()))
+        .map(|_| 1)
+        .map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
+}
+
+/// Deletes a file at `path` (`Result<Bool, String>`), gated by `CAP_FS`.
+///
+/// # Safety
+/// `path` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_file_delete(path: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_FS) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'file_delete' requires --allow-fs".to_string()));
+    }
+    let p = if path.is_null() { "" } else { unsafe { CStr::from_ptr(path) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(std::fs::remove_file(p).map(|_| 1).map_err(|e| e.to_string()))
+}
+
+/// Lists directory entries at `path` (`Result<Array<String>, String>`), gated by `CAP_FS`.
+///
+/// # Safety
+/// `path` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_read_dir(path: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_FS) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'read_dir' requires --allow-fs".to_string()));
+    }
+    let p = if path.is_null() { "." } else { unsafe { CStr::from_ptr(path) }.to_str().unwrap_or(".") };
+    let res = std::fs::read_dir(p).map(|entries| {
+        let mut ptrs = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                ptrs.push(alloc_c_string(name) as i64);
+            }
+        }
+        alloc_aot_array_from_i64(&ptrs)
+    }).map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
+}
+
+/// Reads an environment variable (`Option<String>`).
+///
+/// # Safety
+/// `name` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_env_var(name: *const c_char) -> i64 {
+    let enum_ptr = unsafe { meridian_alloc(16) } as *mut i64;
+    let key = if name.is_null() { "" } else { unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("") };
+    match std::env::var(key) {
+        Ok(val) => unsafe {
+            *enum_ptr = 0;
+            *enum_ptr.add(1) = alloc_c_string(&val) as i64;
+        },
+        Err(_) => unsafe {
+            *enum_ptr = 1;
+            *enum_ptr.add(1) = 0;
+        },
+    }
+    enum_ptr as i64
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_env_args() -> i64 {
+    let ptrs: Vec<i64> = std::env::args().map(|a| alloc_c_string(&a) as i64).collect();
+    alloc_aot_array_from_i64(&ptrs)
+}
+
+#[no_mangle]
+pub extern "C" fn meridian_sleep_ms(ms: i64) -> i64 {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+    0
+}
+
+/// Runs an external command with arguments (`Result<String, String>`), gated by `CAP_RUN`.
+///
+/// # Safety
+/// `cmd` must be a valid C string; `args_arr` must be 0 or a valid AOT string array.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_process_output(cmd: *const c_char, args_arr: i64) -> i64 {
+    if !meridian_has_cap(CAP_RUN) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'process_output' requires --allow-run".to_string()));
+    }
+    let command = if cmd.is_null() { "" } else { unsafe { CStr::from_ptr(cmd) }.to_str().unwrap_or("") };
+    let mut arg_list = Vec::new();
+    if args_arr != 0 {
+        let arr_ptr = args_arr as *const i64;
+        let data_ptr = unsafe { *arr_ptr } as *const i64;
+        let len = unsafe { *arr_ptr.add(1) };
+        if !data_ptr.is_null() && len > 0 {
+            for i in 0..len {
+                let s_ptr = unsafe { *data_ptr.add(i as usize) } as *const c_char;
+                if !s_ptr.is_null() {
+                    if let Ok(s) = unsafe { CStr::from_ptr(s_ptr) }.to_str() {
+                        arg_list.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let res = std::process::Command::new(command)
+        .args(&arg_list)
+        .output()
+        .map(|o| alloc_c_string(&String::from_utf8_lossy(&o.stdout)) as i64)
+        .map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
+}
+
+/// Binds a TCP listener on `addr` (`Result<TcpListener, String>`), gated by `CAP_NET`.
+///
+/// # Safety
+/// `addr` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_tcp_bind(addr: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_NET) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'tcp_bind' requires --allow-net".to_string()));
+    }
+    let a = if addr.is_null() { "" } else { unsafe { CStr::from_ptr(addr) }.to_str().unwrap_or("") };
+    let res = std::net::TcpListener::bind(a)
+        .map(|l| Box::into_raw(Box::new(l)) as i64)
+        .map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
+}
+
+/// Accepts a TCP connection (`Result<TcpStream, String>`), gated by `CAP_NET`.
+///
+/// # Safety
+/// `listener_ptr` must be a valid handle returned by `meridian_tcp_bind`.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_tcp_accept(listener_ptr: i64) -> i64 {
+    if !meridian_has_cap(CAP_NET) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'tcp_accept' requires --allow-net".to_string()));
+    }
+    if listener_ptr == 0 {
+        return result_to_enum_ptr(Err("Invalid TcpListener".to_string()));
+    }
+    let listener = unsafe { &*(listener_ptr as *const std::net::TcpListener) };
+    let res = listener
+        .accept()
+        .map(|(stream, _)| Box::into_raw(Box::new(stream)) as i64)
+        .map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
+}
+
+/// Reads up to 4096 bytes from a TCP stream (`Result<String, String>`), gated by `CAP_NET`.
+///
+/// # Safety
+/// `stream_ptr` must be a valid handle returned by `meridian_tcp_accept`.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_tcp_read(stream_ptr: i64) -> i64 {
+    if !meridian_has_cap(CAP_NET) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'tcp_read' requires --allow-net".to_string()));
+    }
+    if stream_ptr == 0 {
+        return result_to_enum_ptr(Err("Invalid TcpStream".to_string()));
+    }
+    use std::io::Read;
+    let stream = unsafe { &mut *(stream_ptr as *mut std::net::TcpStream) };
+    let mut buf = [0u8; 4096];
+    let res = stream
+        .read(&mut buf)
+        .map(|n| alloc_c_string(&String::from_utf8_lossy(&buf[..n])) as i64)
+        .map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
+}
+
+/// Writes `data` to a TCP stream (`Result<Bool, String>`), gated by `CAP_NET`.
+///
+/// # Safety
+/// `stream_ptr` must be from `meridian_tcp_accept`; `data` must be a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_tcp_write(stream_ptr: i64, data: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_NET) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'tcp_write' requires --allow-net".to_string()));
+    }
+    if stream_ptr == 0 {
+        return result_to_enum_ptr(Err("Invalid TcpStream".to_string()));
+    }
+    use std::io::Write;
+    let stream = unsafe { &mut *(stream_ptr as *mut std::net::TcpStream) };
+    let s = if data.is_null() { "" } else { unsafe { CStr::from_ptr(data) }.to_str().unwrap_or("") };
+    let res = stream
+        .write_all(s.as_bytes())
+        .map(|_| 1)
+        .map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
 }
 
 #[cfg(test)]

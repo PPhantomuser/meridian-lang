@@ -219,6 +219,14 @@ impl JITCompiler {
                     };
                     builder.def_var(Variable::new(*dest), res);
                 }
+                Opcode::Not(dest, src) => {
+                    let val = builder.use_var(Variable::new(*src));
+                    let zero = builder.ins().f64const(0.0);
+                    let is_zero = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, val, zero);
+                    let one = builder.ins().f64const(1.0);
+                    let res = builder.ins().select(is_zero, one, zero);
+                    builder.def_var(Variable::new(*dest), res);
+                }
                 Opcode::CastInt(dest, src, from_float) => {
                     let val = builder.use_var(Variable::new(*src));
                     let res = if *from_float {
@@ -255,6 +263,15 @@ impl JITCompiler {
                     let l = builder.use_var(Variable::new(*left));
                     let r = builder.use_var(Variable::new(*right));
                     let res = builder.ins().fdiv(l, r);
+                    builder.def_var(Variable::new(*dest), res);
+                }
+                Opcode::Mod(dest, left, right, _) => {
+                    let l = builder.use_var(Variable::new(*left));
+                    let r = builder.use_var(Variable::new(*right));
+                    let div = builder.ins().fdiv(l, r);
+                    let tr = builder.ins().trunc(div);
+                    let prod = builder.ins().fmul(tr, r);
+                    let res = builder.ins().fsub(l, prod);
                     builder.def_var(Variable::new(*dest), res);
                 }
                 Opcode::Eq(dest, left, right, _) => {

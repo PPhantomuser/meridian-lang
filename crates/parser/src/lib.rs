@@ -1764,6 +1764,17 @@ impl<'a> Parser<'a> {
                     span: Span::new(start_span.start, end_span.end),
                 }
             }
+            TokenKind::Bang => {
+                let start_span = self.current_token.span;
+                self.advance();
+                let expr = self.parse_expression_impl(25, allow_struct)?;
+                let end_span = expr.span();
+                Expr::Unary {
+                    operator: meridian_ast::UnaryOperator::Not,
+                    operand: Box::new(expr),
+                    span: Span::new(start_span.start, end_span.end),
+                }
+            }
             TokenKind::Ampersand => {
                 let start_span = self.current_token.span;
                 self.advance();
@@ -2804,7 +2815,7 @@ impl<'a> Parser<'a> {
         match self.current_token.kind {
             TokenKind::LParen => 30,
             TokenKind::Plus | TokenKind::Minus => 10,
-            TokenKind::Star | TokenKind::Slash => 20,
+            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 20,
             TokenKind::EqualEqual 
             | TokenKind::NotEqual
             | TokenKind::LessThan 
@@ -2825,6 +2836,7 @@ impl<'a> Parser<'a> {
             TokenKind::Minus => Some(BinaryOperator::Subtract),
             TokenKind::Star => Some(BinaryOperator::Multiply),
             TokenKind::Slash => Some(BinaryOperator::Divide),
+            TokenKind::Percent => Some(BinaryOperator::Modulo),
             TokenKind::EqualEqual => Some(BinaryOperator::Equal),
             TokenKind::NotEqual => Some(BinaryOperator::NotEqual),
             TokenKind::LessThan => Some(BinaryOperator::LessThan),
@@ -2838,7 +2850,7 @@ impl<'a> Parser<'a> {
     fn infix_precedence(&self, op: &BinaryOperator) -> u8 {
         match op {
             BinaryOperator::Add | BinaryOperator::Subtract => 10,
-            BinaryOperator::Multiply | BinaryOperator::Divide => 20,
+            BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo => 20,
             BinaryOperator::Equal 
             | BinaryOperator::NotEqual
             | BinaryOperator::LessThan

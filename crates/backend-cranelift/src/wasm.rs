@@ -55,12 +55,14 @@ fn max_register_in_chunk(chunk: &Chunk, min_regs: usize) -> usize {
             | Opcode::JumpIfFalse(d, _) => *d + 1,
             Opcode::Move(d, s)
             | Opcode::Neg(d, s, _)
+            | Opcode::Not(d, s)
             | Opcode::CastInt(d, s, _)
             | Opcode::CastNumber(d, s) => (*d).max(*s) + 1,
             Opcode::Add(d, l, r, _)
             | Opcode::Sub(d, l, r, _)
             | Opcode::Mul(d, l, r, _)
             | Opcode::Div(d, l, r, _)
+            | Opcode::Mod(d, l, r, _)
             | Opcode::Eq(d, l, r, _)
             | Opcode::Ne(d, l, r, _)
             | Opcode::Lt(d, l, r, _)
@@ -477,6 +479,36 @@ impl WasmCompiler {
                 body.push(0x21);
                 write_uleb128(body, *d as u64);
             }
+            Opcode::Mod(d, l, r, is_f) => {
+                if *is_f {
+                    // f64 modulo: l - trunc(l / r) * r
+                    body.push(0x20);
+                    write_uleb128(body, *l as u64);
+                    body.push(0xBF);
+                    body.push(0x20);
+                    write_uleb128(body, *l as u64);
+                    body.push(0xBF);
+                    body.push(0x20);
+                    write_uleb128(body, *r as u64);
+                    body.push(0xBF);
+                    body.push(0xA3); // f64.div
+                    body.push(0x9E); // f64.trunc
+                    body.push(0x20);
+                    write_uleb128(body, *r as u64);
+                    body.push(0xBF);
+                    body.push(0xA2); // f64.mul
+                    body.push(0xA1); // f64.sub
+                    body.push(0xBD); // i64.reinterpret_f64
+                } else {
+                    body.push(0x20);
+                    write_uleb128(body, *l as u64);
+                    body.push(0x20);
+                    write_uleb128(body, *r as u64);
+                    body.push(0x81); // i64.rem_s
+                }
+                body.push(0x21);
+                write_uleb128(body, *d as u64);
+            }
             Opcode::Eq(d, l, r, is_f)
             | Opcode::Ne(d, l, r, is_f)
             | Opcode::Lt(d, l, r, is_f)
@@ -532,6 +564,18 @@ impl WasmCompiler {
                 body.push(0x21);
                 write_uleb128(body, *d as u64);
             }
+            Opcode::Not(d, s) => {
+                body.push(0x20);
+                write_uleb128(body, *s as u64);
+                body.push(0xBF); // f64.reinterpret_i64
+                body.push(0x44); // f64.const 0.0
+                body.extend_from_slice(&0.0_f64.to_le_bytes());
+                body.push(0x61); // f64.eq -> i32 (1 if 0.0 else 0)
+                body.push(0xB7); // f64.convert_i32_s
+                body.push(0xBD); // i64.reinterpret_f64
+                body.push(0x21);
+                write_uleb128(body, *d as u64);
+            }
             Opcode::CastInt(d, s, from_float) => {
                 body.push(0x20);
                 write_uleb128(body, *s as u64);
@@ -554,7 +598,7 @@ impl WasmCompiler {
                 body.push(0x20);
                 write_uleb128(body, *src as u64);
                 match pty {
-                    PrintType::Int => {
+                    PrintType::Int | PrintType::Option | PrintType::Result => {
                         body.push(0x10);
                         write_uleb128(body, 0); // print_i64
                     }

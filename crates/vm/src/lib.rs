@@ -510,6 +510,18 @@ impl VM {
                                 });
                             }
                         }
+                        Opcode::Not(dest, src) => {
+                            if let Value::Bool(b) = &task.registers[base + src] {
+                                task.registers[base + dest] = Value::Bool(!b);
+                            } else if let Value::Int(v) = &task.registers[base + src] {
+                                task.registers[base + dest] = Value::Bool(*v == 0);
+                            } else {
+                                return Err(RuntimeError {
+                                    message: "Invalid type for logical NOT".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                });
+                            }
+                        }
                         Opcode::CastInt(dest, src, _) => {
                             let val = match &task.registers[base + src] {
                                 Value::Int(v) => Value::Int(*v),
@@ -611,6 +623,34 @@ impl VM {
                             } else {
                                 return Err(RuntimeError {
                                     message: "Invalid types for division".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                });
+                            }
+                        }
+                        Opcode::Mod(dest, left, right, _) => {
+                            if let (Value::Number(l), Value::Number(r)) = (&task.registers[base + left], &task.registers[base + right]) {
+                                if *r == 0.0 {
+                                    return Err(RuntimeError {
+                                        message: "Modulo by zero".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                                task.registers[base + dest] = Value::Number(l % r);
+                            } else if let (Value::Int(l), Value::Int(r)) = (&task.registers[base + left], &task.registers[base + right]) {
+                                if *r == 0 {
+                                    return Err(RuntimeError {
+                                        message: "Modulo by zero".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                                let res = l.checked_rem(*r).ok_or_else(|| RuntimeError {
+                                    message: "Integer overflow in modulo".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                })?;
+                                task.registers[base + dest] = Value::Int(res);
+                            } else {
+                                return Err(RuntimeError {
+                                    message: "Invalid types for modulo".to_string(),
                                     stack_trace: self.generate_stack_trace(&task, &frame),
                                 });
                             }

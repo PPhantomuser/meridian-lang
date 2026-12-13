@@ -70,6 +70,15 @@ struct SqliteApi {
     free: unsafe extern "C" fn(*mut c_void),
 }
 
+#[cfg(any(unix, windows))]
+unsafe fn sym_from_ptr<T>(p: *const c_void) -> Result<T, String> {
+    if p.is_null() {
+        Err("Missing sqlite3 symbol".to_string())
+    } else {
+        Ok(unsafe { std::mem::transmute_copy(&p) })
+    }
+}
+
 #[cfg(unix)]
 fn load_sqlite() -> Result<SqliteApi, String> {
     let candidates = [
@@ -90,11 +99,45 @@ fn load_sqlite() -> Result<SqliteApi, String> {
     }
     unsafe fn sym<T>(h: *mut u8, name: &std::ffi::CStr) -> Result<T, String> {
         let p = dlsym(h, name.as_ptr());
-        if p.is_null() {
-            Err("Missing sqlite3 symbol".to_string())
-        } else {
-            Ok(std::mem::transmute_copy(&p))
+        sym_from_ptr(p as *const c_void)
+    }
+    unsafe {
+        Ok(SqliteApi {
+            open: sym(handle, c"sqlite3_open")?,
+            exec: sym(handle, c"sqlite3_exec")?,
+            prepare_v2: sym(handle, c"sqlite3_prepare_v2")?,
+            step: sym(handle, c"sqlite3_step")?,
+            finalize: sym(handle, c"sqlite3_finalize")?,
+            column_count: sym(handle, c"sqlite3_column_count")?,
+            column_name: sym(handle, c"sqlite3_column_name")?,
+            column_text: sym(handle, c"sqlite3_column_text")?,
+            changes: sym(handle, c"sqlite3_changes")?,
+            errmsg: sym(handle, c"sqlite3_errmsg")?,
+            free: sym(handle, c"sqlite3_free")?,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn load_sqlite() -> Result<SqliteApi, String> {
+    extern "system" {
+        fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *const c_void;
+    }
+    let candidates = [c"sqlite3.dll".as_ptr(), c"winsqlite3.dll".as_ptr()];
+    let mut handle = std::ptr::null_mut();
+    for &c in &candidates {
+        handle = unsafe { LoadLibraryA(c) };
+        if !handle.is_null() {
+            break;
         }
+    }
+    if handle.is_null() {
+        return Err("sqlite3.dll not found on Windows system".to_string());
+    }
+    unsafe fn sym<T>(h: *mut c_void, name: &std::ffi::CStr) -> Result<T, String> {
+        let p = GetProcAddress(h, name.as_ptr());
+        sym_from_ptr(p)
     }
     unsafe {
         Ok(SqliteApi {
@@ -131,7 +174,7 @@ fn json_escape(s: &str) -> String {
 }
 
 pub fn sqlite_open(path: &str) -> Result<i64, String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let api = load_sqlite()?;
         let c_path = CString::new(path).map_err(|_| "Invalid path".to_string())?;
@@ -142,15 +185,15 @@ pub fn sqlite_open(path: &str) -> Result<i64, String> {
         }
         Ok(db as i64)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
-        Err("sqlite_open is currently only supported on Unix".to_string())
+        Err("sqlite_open is not supported on this target".to_string())
     }
 }
 
 pub fn sqlite_exec(db_handle: i64, sql: &str) -> Result<i64, String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if db_handle == 0 {
             return Err("Invalid SQLite database handle".to_string());
@@ -172,15 +215,15 @@ pub fn sqlite_exec(db_handle: i64, sql: &str) -> Result<i64, String> {
         }
         Ok(unsafe { (api.changes)(db) } as i64)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (db_handle, sql);
-        Err("sqlite_exec is currently only supported on Unix".to_string())
+        Err("sqlite_exec is not supported on this target".to_string())
     }
 }
 
 pub fn sqlite_query(db_handle: i64, sql: &str) -> Result<String, String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if db_handle == 0 {
             return Err("Invalid SQLite database handle".to_string());
@@ -241,9 +284,9 @@ pub fn sqlite_query(db_handle: i64, sql: &str) -> Result<String, String> {
         rows_json.push(']');
         Ok(rows_json)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (db_handle, sql);
-        Err("sqlite_query is currently only supported on Unix".to_string())
+        Err("sqlite_query is not supported on this target".to_string())
     }
 }

@@ -17,4 +17,7 @@ target/
 TOOLS/
 dist/
 book&skills/
+problems_to_be_solved/
+*.vsix
+audit_tests/*.o
 MERIDIAN_MASTER_BLUEPRINT.md

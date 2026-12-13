@@ -381,6 +381,7 @@ impl Formatter {
             Expr::Unary { operator, operand, .. } => {
                 match operator {
                     meridian_ast::UnaryOperator::Minus => self.output.push('-'),
+                    meridian_ast::UnaryOperator::Not => self.output.push('!'),
                 }
                 self.format_expr(operand);
             }
@@ -392,6 +393,7 @@ impl Formatter {
                     BinaryOperator::Subtract => self.output.push('-'),
                     BinaryOperator::Multiply => self.output.push('*'),
                     BinaryOperator::Divide => self.output.push('/'),
+                    BinaryOperator::Modulo => self.output.push('%'),
                     BinaryOperator::Equal => self.output.push_str("=="),
                     BinaryOperator::NotEqual => self.output.push_str("!="),
                     BinaryOperator::LessThan => self.output.push('<'),

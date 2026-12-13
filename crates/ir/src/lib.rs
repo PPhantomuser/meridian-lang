@@ -11,6 +11,8 @@ pub enum PrintType {
     Int,
     String,
     Bool,
+    Option,
+    Result,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +50,8 @@ pub enum Opcode {
     ExtractEnum(Register, Register, usize), // dest_start, obj (gets inner values), count
     TryUnwrap(Register, Register),     // dest, src (unwraps Ok, returns if Err)
     Neg(Register, Register, bool),     // dest, src, is_float
+    Not(Register, Register),           // dest, src (boolean NOT)
+    Mod(Register, Register, Register, bool), // dest, left, right, is_float
     CastInt(Register, Register, bool), // dest, src, from_float
     CastNumber(Register, Register),    // dest, src (Int/Number -> Number)
     MakeClosure(Register, String, Register, usize), // dest, fn_name, cap_start, cap_count
@@ -261,10 +265,12 @@ impl Compiler {
                         Type::Int => PrintType::Int,
                         Type::String => PrintType::String,
                         Type::Bool => PrintType::Bool,
-                        _ => PrintType::Float, // Fallback
+                        Type::Option(_) => PrintType::Option,
+                        Type::Result(_, _) => PrintType::Result,
+                        _ => PrintType::Int, // Avoid bitcasting pointers/integers as subnormal f64
                     }
                 } else {
-                    PrintType::Float
+                    PrintType::Int
                 };
                 let reg = self.compile_expr(expr);
                 self.current_chunk.instructions.push(Opcode::Print(reg, print_type));
@@ -426,6 +432,9 @@ impl Compiler {
                     meridian_ast::UnaryOperator::Minus => {
                         self.current_chunk.instructions.push(Opcode::Neg(dest, src, is_float));
                     }
+                    meridian_ast::UnaryOperator::Not => {
+                        self.current_chunk.instructions.push(Opcode::Not(dest, src));
+                    }
                 }
                 dest
             }
@@ -472,6 +481,7 @@ impl Compiler {
                     BinaryOperator::Subtract => Opcode::Sub(dest, left_reg, right_reg, is_float),
                     BinaryOperator::Multiply => Opcode::Mul(dest, left_reg, right_reg, is_float),
                     BinaryOperator::Divide => Opcode::Div(dest, left_reg, right_reg, is_float),
+                    BinaryOperator::Modulo => Opcode::Mod(dest, left_reg, right_reg, is_float),
                     BinaryOperator::Equal => Opcode::Eq(dest, left_reg, right_reg, is_float),
                     BinaryOperator::NotEqual => Opcode::Ne(dest, left_reg, right_reg, is_float),
                     BinaryOperator::LessThan => Opcode::Lt(dest, left_reg, right_reg, is_float),

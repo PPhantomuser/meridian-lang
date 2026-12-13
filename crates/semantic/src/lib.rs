@@ -1322,6 +1322,20 @@ impl SemanticAnalyzer {
                             Type::Error
                         }
                     }
+                    meridian_ast::UnaryOperator::Not => {
+                        if operand_ty == Type::Bool {
+                            Type::Bool
+                        } else {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Cannot apply logical NOT '!' to type {:?}", operand_ty),
+                                "MER0157".to_string(),
+                                *span,
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
+                            Type::Error
+                        }
+                    }
                 }
             }
             Expr::Identifier(name, span) => {
@@ -1372,7 +1386,7 @@ impl SemanticAnalyzer {
                 }
 
                 match operator {
-                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply | BinaryOperator::Divide => {
+                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo => {
                         if left_ty == Type::Number {
                             Type::Number
                         } else if left_ty == Type::Int {
@@ -2204,7 +2218,7 @@ impl SemanticAnalyzer {
                             None,
                         ));
                     }
-                } else {
+                } else if obj_ty != Type::Error && obj_ty != Type::Unknown {
                     self.diagnostics.push(Diagnostic::new(
                         format!("Cannot call methods on type {:?}", obj_ty),
                         "MER0155".to_string(),

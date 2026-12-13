@@ -22,6 +22,9 @@ pub struct AOTCompiler {
     print_i64_func_id: FuncId,
     print_bool_func_id: FuncId,
     print_str_func_id: FuncId,
+    print_option_func_id: FuncId,
+    print_result_func_id: FuncId,
+    div_by_zero_func_id: FuncId,
     malloc_func_id: FuncId,
     release_func_id: FuncId,
     set_caps_func_id: FuncId,
@@ -95,6 +98,18 @@ impl AOTCompiler {
         let print_str_func_id = module
             .declare_function("print_str", Linkage::Import, &print_str_sig)
             .unwrap();
+        let mut print_enum_sig = module.make_signature();
+        print_enum_sig.params.push(AbiParam::new(types::I64));
+        let print_option_func_id = module
+            .declare_function("meridian_print_option", Linkage::Import, &print_enum_sig)
+            .unwrap();
+        let print_result_func_id = module
+            .declare_function("meridian_print_result", Linkage::Import, &print_enum_sig)
+            .unwrap();
+        let div_zero_sig = module.make_signature();
+        let div_by_zero_func_id = module
+            .declare_function("meridian_div_by_zero", Linkage::Import, &div_zero_sig)
+            .unwrap();
 
         let ctx = module.make_context();
 
@@ -107,6 +122,9 @@ impl AOTCompiler {
             print_i64_func_id,
             print_bool_func_id,
             print_str_func_id,
+            print_option_func_id,
+            print_result_func_id,
+            div_by_zero_func_id,
             malloc_func_id,
             release_func_id,
             set_caps_func_id,
@@ -176,7 +194,7 @@ impl AOTCompiler {
                 self.functions.insert(mer_name.to_string(), func_id);
             }
         }
-        let extra_ffi_builtins: [(&str, &str, usize); 30] = [
+        let extra_ffi_builtins: &[(&str, &str, usize)] = &[
             ("vecdeque_pop_front", "meridian_vecdeque_pop_front", 1),
             ("dlopen", "meridian_dlopen", 1),
             ("dlsym", "meridian_dlsym", 3),
@@ -207,8 +225,32 @@ impl AOTCompiler {
             ("time_parse_iso", "meridian_time_parse_iso", 1),
             ("time_add_days", "meridian_time_add_days", 2),
             ("time_diff_ms", "meridian_time_diff_ms", 2),
+            ("math_sqrt", "meridian_math_sqrt", 1),
+            ("math_pow", "meridian_math_pow", 2),
+            ("math_floor", "meridian_math_floor", 1),
+            ("math_ceil", "meridian_math_ceil", 1),
+            ("hashset_new", "meridian_hashset_new", 0),
+            ("hashset_insert", "meridian_hashset_insert", 2),
+            ("hashset_contains", "meridian_hashset_contains", 2),
+            ("string_split", "meridian_string_split", 2),
+            ("string_substring", "meridian_string_substring", 3),
+            ("json_parse", "meridian_json_parse", 1),
+            ("read_file", "meridian_read_file", 1),
+            ("file_write", "meridian_file_write", 2),
+            ("file_append", "meridian_file_append", 2),
+            ("file_delete", "meridian_file_delete", 1),
+            ("file_exists", "meridian_file_exists", 1),
+            ("read_dir", "meridian_read_dir", 1),
+            ("env_var", "meridian_env_var", 1),
+            ("env_args", "meridian_env_args", 0),
+            ("sleep_ms", "meridian_sleep_ms", 1),
+            ("process_output", "meridian_process_output", 2),
+            ("tcp_bind", "meridian_tcp_bind", 1),
+            ("tcp_accept", "meridian_tcp_accept", 1),
+            ("tcp_read", "meridian_tcp_read", 1),
+            ("tcp_write", "meridian_tcp_write", 2),
         ];
-        for (mer_name, c_name, argc) in extra_ffi_builtins {
+        for &(mer_name, c_name, argc) in extra_ffi_builtins {
             if !self.functions.contains_key(mer_name) {
                 let mut sig = self.module.make_signature();
                 for _ in 0..argc {
@@ -399,6 +441,16 @@ impl AOTCompiler {
                         store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
+                Opcode::Not(dest, src) => {
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
+                    let val_f64 = builder.ins().bitcast(types::F64, MemFlags::new(), val_i64);
+                    let zero = builder.ins().f64const(0.0);
+                    let is_zero = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, val_f64, zero);
+                    let one = builder.ins().f64const(1.0);
+                    let res_f64 = builder.ins().select(is_zero, one, zero);
+                    let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res_f64);
+                    store_reg(&mut builder, &borrow_slots, *dest, res_i64);
+                }
                 Opcode::CastInt(dest, src, _from_float) => {
                     let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
                     let val_f64 = builder.ins().bitcast(types::F64, MemFlags::new(), val_i64);
@@ -458,6 +510,14 @@ impl AOTCompiler {
                         PrintType::String => {
                             let local_print_str = self.module.declare_func_in_func(self.print_str_func_id, builder.func);
                             builder.ins().call(local_print_str, &[val_i64]);
+                        }
+                        PrintType::Option => {
+                            let local_print_opt = self.module.declare_func_in_func(self.print_option_func_id, builder.func);
+                            builder.ins().call(local_print_opt, &[val_i64]);
+                        }
+                        PrintType::Result => {
+                            let local_print_res = self.module.declare_func_in_func(self.print_result_func_id, builder.func);
+                            builder.ins().call(local_print_res, &[val_i64]);
                         }
                     }
                 }
@@ -587,7 +647,48 @@ impl AOTCompiler {
                         let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res);
                         store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     } else {
+                        let trap_blk = builder.create_block();
+                        let ok_blk = builder.create_block();
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        let is_zero = builder.ins().icmp(IntCC::Equal, r_i64, zero);
+                        builder.ins().brif(is_zero, trap_blk, &[], ok_blk, &[]);
+                        builder.switch_to_block(trap_blk);
+                        builder.seal_block(trap_blk);
+                        let div_zero = self.module.declare_func_in_func(self.div_by_zero_func_id, builder.func);
+                        builder.ins().call(div_zero, &[]);
+                        builder.ins().jump(ok_blk, &[]);
+                        builder.switch_to_block(ok_blk);
+                        builder.seal_block(ok_blk);
                         let res_i64 = builder.ins().sdiv(l_i64, r_i64);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
+                    }
+                }
+                Opcode::Mod(dest, left, right, is_float) => {
+                    let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
+                    let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
+                    if *is_float {
+                        let l = builder.ins().bitcast(types::F64, MemFlags::new(), l_i64);
+                        let r = builder.ins().bitcast(types::F64, MemFlags::new(), r_i64);
+                        let div = builder.ins().fdiv(l, r);
+                        let tr = builder.ins().trunc(div);
+                        let prod = builder.ins().fmul(tr, r);
+                        let res = builder.ins().fsub(l, prod);
+                        let res_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), res);
+                        store_reg(&mut builder, &borrow_slots, *dest, res_i64);
+                    } else {
+                        let trap_blk = builder.create_block();
+                        let ok_blk = builder.create_block();
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        let is_zero = builder.ins().icmp(IntCC::Equal, r_i64, zero);
+                        builder.ins().brif(is_zero, trap_blk, &[], ok_blk, &[]);
+                        builder.switch_to_block(trap_blk);
+                        builder.seal_block(trap_blk);
+                        let div_zero = self.module.declare_func_in_func(self.div_by_zero_func_id, builder.func);
+                        builder.ins().call(div_zero, &[]);
+                        builder.ins().jump(ok_blk, &[]);
+                        builder.switch_to_block(ok_blk);
+                        builder.seal_block(ok_blk);
+                        let res_i64 = builder.ins().srem(l_i64, r_i64);
                         store_reg(&mut builder, &borrow_slots, *dest, res_i64);
                     }
                 }
@@ -831,6 +932,7 @@ fn max_register_in_chunk(chunk: &Chunk) -> usize {
             Opcode::LoadConst(d, _) | Opcode::Return(d) | Opcode::Print(d, _) => *d,
             Opcode::Move(d, s)
             | Opcode::Neg(d, s, _)
+            | Opcode::Not(d, s)
             | Opcode::CastInt(d, s, _)
             | Opcode::CastNumber(d, s)
             | Opcode::Borrow(d, s)
@@ -848,6 +950,7 @@ fn max_register_in_chunk(chunk: &Chunk) -> usize {
             | Opcode::Sub(d, l, r, _)
             | Opcode::Mul(d, l, r, _)
             | Opcode::Div(d, l, r, _)
+            | Opcode::Mod(d, l, r, _)
             | Opcode::Eq(d, l, r, _)
             | Opcode::Ne(d, l, r, _)
             | Opcode::Lt(d, l, r, _)

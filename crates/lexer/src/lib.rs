@@ -45,6 +45,7 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    Percent,
     Semicolon,
     Colon,
     Comma,
@@ -135,6 +136,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 '*' => return Token { kind: TokenKind::Star, span: Span::new(start, start + 1) },
+                '%' => return Token { kind: TokenKind::Percent, span: Span::new(start, start + 1) },
                 ';' => return Token { kind: TokenKind::Semicolon, span: Span::new(start, start + 1) },
                 ':' => return Token { kind: TokenKind::Colon, span: Span::new(start, start + 1) },
                 ',' => return Token { kind: TokenKind::Comma, span: Span::new(start, start + 1) },
