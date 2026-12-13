@@ -58,7 +58,7 @@ echo "      Target: ${OS} (${ARCH})"
 echo "[2/4] Downloading Meridian CLI and AOT static runtime..."
 mkdir -p "$INSTALL_DIR" "$LIB_DIR"
 
-if curl --http1.1 --retry 3 --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o "$INSTALL_DIR/$BIN_NAME"; then
+if curl --http1.1 --retry 5 --retry-delay 2 -#fL "$DOWNLOAD_URL" -o "$INSTALL_DIR/$BIN_NAME"; then
     chmod +x "$INSTALL_DIR/$BIN_NAME"
     echo "      Installed CLI: $INSTALL_DIR/$BIN_NAME"
 else
@@ -70,7 +70,7 @@ fi
 if [ "$OS" != "windows" ]; then
     RUNTIME_FILE="libmeridian_runtime-${OS}-${ARCH}.a"
     RUNTIME_URL="https://github.com/${REPO}/releases/latest/download/${RUNTIME_FILE}"
-    if curl --http1.1 --retry 3 --retry-delay 2 -fsSL "$RUNTIME_URL" -o "$LIB_DIR/libmeridian_runtime.a" 2>/dev/null; then
+    if curl --http1.1 --retry 5 --retry-delay 2 -#fL "$RUNTIME_URL" -o "$LIB_DIR/libmeridian_runtime.a" 2>/dev/null; then
         cp "$LIB_DIR/libmeridian_runtime.a" "$INSTALL_DIR/libmeridian_runtime.a"
         echo "      Installed AOT runtime: $LIB_DIR/libmeridian_runtime.a"
     else
