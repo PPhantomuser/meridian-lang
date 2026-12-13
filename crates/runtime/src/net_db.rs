@@ -55,7 +55,7 @@ extern "C" {
     fn dlsym(handle: *mut u8, symbol: *const c_char) -> *mut u8;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SqliteApi {
     open: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int,
     exec: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void, *mut *mut c_char) -> c_int,
@@ -121,8 +121,8 @@ fn load_sqlite() -> Result<SqliteApi, String> {
 #[cfg(windows)]
 fn load_sqlite() -> Result<SqliteApi, String> {
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;
-        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *const c_void;
+        fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut u8;
+        fn GetProcAddress(hModule: *mut u8, lpProcName: *const c_char) -> *mut u8;
     }
     let candidates = [c"sqlite3.dll".as_ptr(), c"winsqlite3.dll".as_ptr()];
     let mut handle = std::ptr::null_mut();
@@ -135,9 +135,9 @@ fn load_sqlite() -> Result<SqliteApi, String> {
     if handle.is_null() {
         return Err("sqlite3.dll not found on Windows system".to_string());
     }
-    unsafe fn sym<T>(h: *mut c_void, name: &std::ffi::CStr) -> Result<T, String> {
+    unsafe fn sym<T>(h: *mut u8, name: &std::ffi::CStr) -> Result<T, String> {
         let p = GetProcAddress(h, name.as_ptr());
-        sym_from_ptr(p)
+        sym_from_ptr(p as *const c_void)
     }
     unsafe {
         Ok(SqliteApi {
