@@ -1227,6 +1227,8 @@ fn link_aot_executable(
                 cmd.arg(lib);
                 if cfg!(target_os = "windows") {
                     cmd.args(["-lws2_32", "-luserenv", "-lbcrypt", "-ladvapi32"]);
+                } else if cfg!(target_os = "linux") {
+                    cmd.args(["-lm", "-ldl", "-lpthread"]);
                 }
             }
             cmd.arg("-o").arg(bin_path);
