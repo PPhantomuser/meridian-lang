@@ -70,6 +70,14 @@ fn max_register_in_chunk(chunk: &Chunk, min_regs: usize) -> usize {
             | Opcode::Gt(d, l, r, _)
             | Opcode::Ge(d, l, r, _) => (*d).max(*l).max(*r) + 1,
             Opcode::Call(d, _, start, count) => (*d).max(start + count) + 1,
+            Opcode::MakeArray(d, start, count)
+            | Opcode::MakeStruct(d, count, start) => (*d).max(start + count) + 1,
+            Opcode::MakeEnum(d, _, start, count) => (*d).max(start + count) + 1,
+            Opcode::ArrayIndex(d, a, i) | Opcode::ArrayAssign(d, a, i) => (*d).max(*a).max(*i) + 1,
+            Opcode::FieldAccess(d, o, _) | Opcode::FieldAssign(d, _, o) => (*d).max(*o) + 1,
+            Opcode::CheckEnum(d, o, _) => (*d).max(*o) + 1,
+            Opcode::ExtractEnum(d, o, count) => (d + count).max(*o + 1),
+            Opcode::DerefAssign(p, v) => (*p).max(*v) + 1,
             _ => 0,
         };
         if m > max_r {
@@ -196,11 +204,21 @@ impl WasmCompiler {
         }
         write_uleb128(&mut func_sec, 3); // meridian_main: () -> i64
 
-        // Memory section (1 page min)
+        // Memory section (4 pages min = 256 KB for bump-allocated arrays/structs/enums)
         let mut mem_sec = Vec::new();
         write_uleb128(&mut mem_sec, 1);
         mem_sec.push(0x00);
-        write_uleb128(&mut mem_sec, 1);
+        write_uleb128(&mut mem_sec, 4);
+
+        // Global section: global 0 = mutable i32 bump allocator (__heap_ptr)
+        let heap_start = ((self.data_buf.len() + 7) & !7) as i64;
+        let mut global_sec = Vec::new();
+        write_uleb128(&mut global_sec, 1);
+        global_sec.push(TYPE_I32);
+        global_sec.push(0x01); // mutable
+        global_sec.push(0x41); // i32.const
+        write_sleb128(&mut global_sec, heap_start);
+        global_sec.push(0x0B); // end
 
         // Export section
         let mut export_sec = Vec::new();
@@ -245,6 +263,7 @@ impl WasmCompiler {
         write_section(&mut out, 2, &import_sec);
         write_section(&mut out, 3, &func_sec);
         write_section(&mut out, 5, &mem_sec);
+        write_section(&mut out, 6, &global_sec);
         write_section(&mut out, 7, &export_sec);
         write_section(&mut out, 10, &code_sec);
         write_section(&mut out, 11, &data_sec);
@@ -619,7 +638,17 @@ impl WasmCompiler {
                 }
             }
             Opcode::Call(dest, name, arg_start, arg_count) => {
-                if let Some(&f_idx) = func_indices.get(name) {
+                if name == "len" && *arg_count == 1 {
+                    // Read array header length: i64.load offset=0 (i32.wrap_i64(arr))
+                    body.push(0x20);
+                    write_uleb128(body, *arg_start as u64);
+                    body.push(0xA7); // i32.wrap_i64
+                    body.push(0x29); // i64.load
+                    body.push(0x03); // align 8
+                    write_uleb128(body, 0);
+                    body.push(0x21);
+                    write_uleb128(body, *dest as u64);
+                } else if let Some(&f_idx) = func_indices.get(name) {
                     for j in 0..*arg_count {
                         body.push(0x20);
                         write_uleb128(body, (arg_start + j) as u64);
@@ -630,6 +659,181 @@ impl WasmCompiler {
                     write_uleb128(body, *dest as u64);
                 } else {
                     return Err(format!("Unsupported call '{}' for wasm32 target", name));
+                }
+            }
+            Opcode::MakeArray(dest, first_elem, count) => {
+                let bytes = ((1 + *count) * 8) as i64;
+                // dest = __heap_ptr; __heap_ptr += bytes
+                body.push(0x23); // global.get 0
+                write_uleb128(body, 0);
+                body.push(0xAD); // i64.extend_i32_u
+                body.push(0x21); // local.set dest
+                write_uleb128(body, *dest as u64);
+                body.push(0x23); // global.get 0
+                write_uleb128(body, 0);
+                body.push(0x41); // i32.const bytes
+                write_sleb128(body, bytes);
+                body.push(0x6A); // i32.add
+                body.push(0x24); // global.set 0
+                write_uleb128(body, 0);
+                // Store length at offset 0
+                body.push(0x20);
+                write_uleb128(body, *dest as u64);
+                body.push(0xA7);
+                body.push(0x42); // i64.const count
+                write_sleb128(body, *count as i64);
+                body.push(0x37); // i64.store
+                body.push(0x03);
+                write_uleb128(body, 0);
+                for i in 0..*count {
+                    body.push(0x20);
+                    write_uleb128(body, *dest as u64);
+                    body.push(0xA7);
+                    body.push(0x20);
+                    write_uleb128(body, (first_elem + i) as u64);
+                    body.push(0x37); // i64.store
+                    body.push(0x03);
+                    write_uleb128(body, ((i + 1) * 8) as u64);
+                }
+            }
+            Opcode::ArrayIndex(dest, arr, idx) => {
+                // i64.load(i32.wrap_i64(arr) + 8 + i32.wrap_i64(idx) * 8)
+                body.push(0x20);
+                write_uleb128(body, *arr as u64);
+                body.push(0xA7);
+                body.push(0x20);
+                write_uleb128(body, *idx as u64);
+                body.push(0xA7);
+                body.push(0x41);
+                write_sleb128(body, 8);
+                body.push(0x6C); // i32.mul
+                body.push(0x6A); // i32.add
+                body.push(0x29); // i64.load offset=8
+                body.push(0x03);
+                write_uleb128(body, 8);
+                body.push(0x21);
+                write_uleb128(body, *dest as u64);
+            }
+            Opcode::ArrayAssign(arr, idx, val) => {
+                body.push(0x20);
+                write_uleb128(body, *arr as u64);
+                body.push(0xA7);
+                body.push(0x20);
+                write_uleb128(body, *idx as u64);
+                body.push(0xA7);
+                body.push(0x41);
+                write_sleb128(body, 8);
+                body.push(0x6C);
+                body.push(0x6A);
+                body.push(0x20);
+                write_uleb128(body, *val as u64);
+                body.push(0x37); // i64.store offset=8
+                body.push(0x03);
+                write_uleb128(body, 8);
+            }
+            Opcode::MakeStruct(dest, count, first_field) => {
+                let bytes = ((*count).max(1) * 8) as i64;
+                body.push(0x23);
+                write_uleb128(body, 0);
+                body.push(0xAD);
+                body.push(0x21);
+                write_uleb128(body, *dest as u64);
+                body.push(0x23);
+                write_uleb128(body, 0);
+                body.push(0x41);
+                write_sleb128(body, bytes);
+                body.push(0x6A);
+                body.push(0x24);
+                write_uleb128(body, 0);
+                for i in 0..*count {
+                    body.push(0x20);
+                    write_uleb128(body, *dest as u64);
+                    body.push(0xA7);
+                    body.push(0x20);
+                    write_uleb128(body, (first_field + i) as u64);
+                    body.push(0x37);
+                    body.push(0x03);
+                    write_uleb128(body, (i * 8) as u64);
+                }
+            }
+            Opcode::FieldAccess(dest, obj, idx) => {
+                body.push(0x20);
+                write_uleb128(body, *obj as u64);
+                body.push(0xA7);
+                body.push(0x29);
+                body.push(0x03);
+                write_uleb128(body, (*idx * 8) as u64);
+                body.push(0x21);
+                write_uleb128(body, *dest as u64);
+            }
+            Opcode::FieldAssign(obj, idx, val) => {
+                body.push(0x20);
+                write_uleb128(body, *obj as u64);
+                body.push(0xA7);
+                body.push(0x20);
+                write_uleb128(body, *val as u64);
+                body.push(0x37);
+                body.push(0x03);
+                write_uleb128(body, (*idx * 8) as u64);
+            }
+            Opcode::MakeEnum(dest, tag, val_start, count) => {
+                let bytes = ((1 + *count) * 8) as i64;
+                body.push(0x23);
+                write_uleb128(body, 0);
+                body.push(0xAD);
+                body.push(0x21);
+                write_uleb128(body, *dest as u64);
+                body.push(0x23);
+                write_uleb128(body, 0);
+                body.push(0x41);
+                write_sleb128(body, bytes);
+                body.push(0x6A);
+                body.push(0x24);
+                write_uleb128(body, 0);
+                // Store tag at offset 0
+                body.push(0x20);
+                write_uleb128(body, *dest as u64);
+                body.push(0xA7);
+                body.push(0x42);
+                write_sleb128(body, *tag as i64);
+                body.push(0x37);
+                body.push(0x03);
+                write_uleb128(body, 0);
+                for i in 0..*count {
+                    body.push(0x20);
+                    write_uleb128(body, *dest as u64);
+                    body.push(0xA7);
+                    body.push(0x20);
+                    write_uleb128(body, (val_start + i) as u64);
+                    body.push(0x37);
+                    body.push(0x03);
+                    write_uleb128(body, ((i + 1) * 8) as u64);
+                }
+            }
+            Opcode::CheckEnum(dest, obj, tag) => {
+                body.push(0x20);
+                write_uleb128(body, *obj as u64);
+                body.push(0xA7);
+                body.push(0x29);
+                body.push(0x03);
+                write_uleb128(body, 0);
+                body.push(0x42);
+                write_sleb128(body, *tag as i64);
+                body.push(0x51); // i64.eq -> i32
+                body.push(0xAD); // i64.extend_i32_u
+                body.push(0x21);
+                write_uleb128(body, *dest as u64);
+            }
+            Opcode::ExtractEnum(dest, obj, count) => {
+                for i in 0..*count {
+                    body.push(0x20);
+                    write_uleb128(body, *obj as u64);
+                    body.push(0xA7);
+                    body.push(0x29);
+                    body.push(0x03);
+                    write_uleb128(body, ((i + 1) * 8) as u64);
+                    body.push(0x21);
+                    write_uleb128(body, (dest + i) as u64);
                 }
             }
             _ => {

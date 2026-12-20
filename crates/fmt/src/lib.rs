@@ -82,7 +82,7 @@ impl Formatter {
                 self.format_expr(expr);
                 self.output.push(';');
             }
-            Stmt::Function { name, type_params, parameters, return_type, is_async, body, doc_comment, attributes, .. } => {
+            Stmt::Function { name, type_params, parameters, return_type, is_async, body, doc_comment, attributes, effects, requires, ensures, .. } => {
                 if let Some(doc) = doc_comment {
                     for line in doc.lines() {
                         self.push_indent();
@@ -120,6 +120,17 @@ impl Formatter {
                 }
                 self.output.push_str(") -> ");
                 self.format_type(return_type);
+                for eff in effects {
+                    self.output.push_str(&format!(" !{}", eff));
+                }
+                for req in requires {
+                    self.output.push_str(" requires ");
+                    self.format_expr(req);
+                }
+                for ens in ensures {
+                    self.output.push_str(" ensures ");
+                    self.format_expr(ens);
+                }
                 self.output.push(' ');
                 self.format_expr(body);
             }

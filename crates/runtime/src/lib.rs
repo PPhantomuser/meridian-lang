@@ -569,10 +569,20 @@ pub unsafe extern "C" fn meridian_json_stringify(map_ptr: i64) -> *const c_char 
     alloc_c_string(&out)
 }
 
+static VECDEQUE_PTRS: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+
+fn vecdeque_registry() -> &'static Mutex<std::collections::HashSet<usize>> {
+    VECDEQUE_PTRS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
 #[no_mangle]
 pub extern "C" fn meridian_vecdeque_new() -> i64 {
     let boxed = Box::<std::collections::VecDeque<i64>>::default();
-    Box::into_raw(boxed) as i64
+    let ptr = Box::into_raw(boxed) as usize;
+    if let Ok(mut reg) = vecdeque_registry().lock() {
+        reg.insert(ptr);
+    }
+    ptr as i64
 }
 
 /// Pushes a 64-bit value to the back of an AOT `VecDeque`.
@@ -1306,35 +1316,171 @@ pub unsafe extern "C" fn meridian_string_substring(s: *const c_char, start: i64,
     alloc_c_string(&sub)
 }
 
-/// Parses a flat JSON object string into an `AotHashMap` wrapped in `Result`.
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return Err("Expected '\"'".to_string());
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        match b {
+            b'"' => return Ok(out),
+            b'\\' => {
+                let esc = *bytes.get(*pos).ok_or_else(|| "Unterminated escape".to_string())?;
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    other => out.push(other as char),
+                }
+            }
+            other => out.push(other as char),
+        }
+    }
+    Err("Unterminated string".to_string())
+}
+
+fn parse_json_value(bytes: &[u8], pos: &mut usize) -> Result<i64, String> {
+    skip_json_ws(bytes, pos);
+    let b = *bytes.get(*pos).ok_or_else(|| "Unexpected end of JSON".to_string())?;
+    match b {
+        b'{' => {
+            *pos += 1;
+            let map_ptr = meridian_hashmap_new();
+            let hm = unsafe { &mut *(map_ptr as *mut AotHashMap) };
+            skip_json_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Ok(map_ptr);
+            }
+            loop {
+                skip_json_ws(bytes, pos);
+                let key = parse_json_str(bytes, pos)?;
+                skip_json_ws(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return Err("Expected ':' after object key".to_string());
+                }
+                *pos += 1;
+                skip_json_ws(bytes, pos);
+                let val_start = *pos;
+                if bytes.get(*pos) == Some(&b'"') {
+                    let s = parse_json_str(bytes, pos)?;
+                    hm.map.insert(key, AotJsonValue::Str(s));
+                } else {
+                    let v_raw = parse_json_value(bytes, pos)?;
+                    let slice = std::str::from_utf8(&bytes[val_start..*pos]).unwrap_or("").trim();
+                    if let Ok(n) = slice.parse::<i64>() {
+                        hm.map.insert(key, AotJsonValue::Int(n));
+                    } else if slice == "true"
+                        || slice == "false"
+                        || slice == "null"
+                        || slice.starts_with('{')
+                        || slice.starts_with('[')
+                    {
+                        hm.map.insert(key, AotJsonValue::Str(slice.to_string()));
+                    } else {
+                        hm.map.insert(key, AotJsonValue::Int(v_raw));
+                    }
+                }
+                skip_json_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b'}') => {
+                        *pos += 1;
+                        return Ok(map_ptr);
+                    }
+                    _ => return Err("Expected ',' or '}' in JSON object".to_string()),
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            let mut elems = Vec::new();
+            skip_json_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Ok(alloc_aot_array_from_i64(&elems));
+            }
+            loop {
+                elems.push(parse_json_value(bytes, pos)?);
+                skip_json_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b']') => {
+                        *pos += 1;
+                        return Ok(alloc_aot_array_from_i64(&elems));
+                    }
+                    _ => return Err("Expected ',' or ']' in JSON array".to_string()),
+                }
+            }
+        }
+        b'"' => Ok(alloc_c_string(&parse_json_str(bytes, pos)?) as i64),
+        b't' if bytes[*pos..].starts_with(b"true") => {
+            *pos += 4;
+            Ok(1)
+        }
+        b'f' if bytes[*pos..].starts_with(b"false") => {
+            *pos += 5;
+            Ok(0)
+        }
+        b'n' if bytes[*pos..].starts_with(b"null") => {
+            *pos += 4;
+            Ok(0)
+        }
+        b'-' | b'0'..=b'9' => {
+            let start = *pos;
+            while *pos < bytes.len()
+                && matches!(bytes[*pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                *pos += 1;
+            }
+            let num_s = std::str::from_utf8(&bytes[start..*pos]).map_err(|_| "Invalid number".to_string())?;
+            if let Ok(i) = num_s.parse::<i64>() {
+                Ok(i)
+            } else if let Ok(f) = num_s.parse::<f64>() {
+                Ok(f.to_bits() as i64)
+            } else {
+                Err(format!("Invalid JSON number '{}'", num_s))
+            }
+        }
+        _ => Err(format!("Unexpected character '{}' in JSON", b as char)),
+    }
+}
+
+/// Parses any JSON value (objects, arrays, strings, numbers, bools, null recursively) into `Result`.
 ///
 /// # Safety
 /// `s` must be null or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn meridian_json_parse(s: *const c_char) -> i64 {
-    let text = if s.is_null() { "" } else { unsafe { CStr::from_ptr(s) }.to_str().unwrap_or("") }.trim();
-    if !(text.starts_with('{') && text.ends_with('}')) {
-        return result_to_enum_ptr(Err("Invalid JSON object".to_string()));
-    }
-    let map_ptr = meridian_hashmap_new();
-    let hm = unsafe { &mut *(map_ptr as *mut AotHashMap) };
-    let inner = text[1..text.len() - 1].trim();
-    if !inner.is_empty() {
-        for pair in inner.split(',') {
-            if let Some((k_raw, v_raw)) = pair.split_once(':') {
-                let k = k_raw.trim().trim_matches('"').to_string();
-                let v = v_raw.trim();
-                if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
-                    hm.map.insert(k, AotJsonValue::Str(v[1..v.len() - 1].to_string()));
-                } else if let Ok(n) = v.parse::<i64>() {
-                    hm.map.insert(k, AotJsonValue::Int(n));
-                } else {
-                    hm.map.insert(k, AotJsonValue::Str(v.to_string()));
-                }
+    let text = if s.is_null() { "" } else { unsafe { CStr::from_ptr(s) }.to_str().unwrap_or("") };
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    match parse_json_value(bytes, &mut pos) {
+        Ok(val) => {
+            skip_json_ws(bytes, &mut pos);
+            if pos != bytes.len() {
+                result_to_enum_ptr(Err("Trailing characters after JSON value".to_string()))
+            } else {
+                result_to_enum_ptr(Ok(val))
             }
         }
+        Err(e) => result_to_enum_ptr(Err(e)),
     }
-    result_to_enum_ptr(Ok(map_ptr))
 }
 
 /// Reads a file to a string (`Result<String, String>`), gated by `CAP_FS`.
@@ -1468,15 +1614,31 @@ pub unsafe extern "C" fn meridian_process_output(cmd: *const c_char, args_arr: i
     let command = if cmd.is_null() { "" } else { unsafe { CStr::from_ptr(cmd) }.to_str().unwrap_or("") };
     let mut arg_list = Vec::new();
     if args_arr != 0 {
-        let arr_ptr = args_arr as *const i64;
-        let data_ptr = unsafe { *arr_ptr } as *const i64;
-        let len = unsafe { *arr_ptr.add(1) };
-        if !data_ptr.is_null() && len > 0 {
-            for i in 0..len {
-                let s_ptr = unsafe { *data_ptr.add(i as usize) } as *const c_char;
+        let is_deque = vecdeque_registry()
+            .lock()
+            .map(|reg| reg.contains(&(args_arr as usize)))
+            .unwrap_or(false);
+        if is_deque {
+            let dq = unsafe { &*(args_arr as *const std::collections::VecDeque<i64>) };
+            for &item in dq.iter() {
+                let s_ptr = item as *const c_char;
                 if !s_ptr.is_null() {
                     if let Ok(s) = unsafe { CStr::from_ptr(s_ptr) }.to_str() {
                         arg_list.push(s.to_string());
+                    }
+                }
+            }
+        } else {
+            let arr_ptr = args_arr as *const i64;
+            let data_ptr = unsafe { *arr_ptr } as *const i64;
+            let len = unsafe { *arr_ptr.add(1) };
+            if !data_ptr.is_null() && len > 0 {
+                for i in 0..len {
+                    let s_ptr = unsafe { *data_ptr.add(i as usize) } as *const c_char;
+                    if !s_ptr.is_null() {
+                        if let Ok(s) = unsafe { CStr::from_ptr(s_ptr) }.to_str() {
+                            arg_list.push(s.to_string());
+                        }
                     }
                 }
             }

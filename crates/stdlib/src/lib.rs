@@ -226,11 +226,17 @@ pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
             if let Value::String(s) = &args[0] {
                 let parsed: Result<serde_json::Value, _> = serde_json::from_str(s);
                 match parsed {
-                    Ok(val) => Value::NativeObject("Unknown".to_string(), std::sync::Arc::new(std::sync::Mutex::new(val))),
-                    Err(_) => Value::Null,
+                    Ok(val) => Value::Enum(
+                        0,
+                        vec![Value::NativeObject(
+                            "Unknown".to_string(),
+                            std::sync::Arc::new(std::sync::Mutex::new(val)),
+                        )],
+                    ),
+                    Err(e) => Value::Enum(1, vec![Value::String(e.to_string())]),
                 }
             } else {
-                return Value::Error("json_parse expects a string".to_string());
+                Value::Error("json_parse expects a string".to_string())
             }
         }),
     );
@@ -456,23 +462,34 @@ pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
                 return Value::Error("PermissionDenied: 'process_output' requires --allow-run".to_string());
             }
             if args.len() != 2 {
-                return Value::Error("process_output expects 2 arguments (command, vecdeque_args)".to_string());
+                return Value::Error("process_output expects 2 arguments (command, array_or_vecdeque_args)".to_string());
             }
             if let Value::String(cmd) = &args[0] {
                 let mut command = std::process::Command::new(cmd);
-                if let Value::NativeObject(_, obj) = &args[1] {
-                    let guard = obj.lock().unwrap();
-                    if let Some(deque) = guard.downcast_ref::<std::collections::VecDeque<Value>>() {
-                        for arg in deque.iter() {
+                match &args[1] {
+                    Value::Array(arr) => {
+                        let guard = arr.lock().unwrap();
+                        for arg in guard.iter() {
                             if let Value::String(s) = arg {
                                 command.arg(s);
                             }
                         }
-                    } else {
-                        return Value::Error("process_output args must be a VecDeque".to_string());
                     }
-                } else {
-                    return Value::Error("process_output args must be a VecDeque NativeObject".to_string());
+                    Value::NativeObject(_, obj) => {
+                        let guard = obj.lock().unwrap();
+                        if let Some(deque) = guard.downcast_ref::<std::collections::VecDeque<Value>>() {
+                            for arg in deque.iter() {
+                                if let Value::String(s) = arg {
+                                    command.arg(s);
+                                }
+                            }
+                        } else {
+                            return Value::Error("process_output args must be an Array or VecDeque".to_string());
+                        }
+                    }
+                    _ => {
+                        return Value::Error("process_output args must be an Array<String> or VecDeque".to_string());
+                    }
                 }
                 match command.output() {
                     Ok(output) => {
@@ -484,7 +501,7 @@ pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
                     }
                 }
             } else {
-                return Value::Error("process_output command must be String".to_string());
+                Value::Error("process_output command must be String".to_string())
             }
         }),
     );

@@ -896,6 +896,22 @@ impl VM {
                                 });
                             }
                         }
+                        Opcode::DerefAssign(ptr_reg, val_reg) => {
+                            if let Value::Reference(ptr) = task.registers[base + ptr_reg] {
+                                if ptr >= task.registers.len() {
+                                    return Err(RuntimeError {
+                                        message: "Dangling reference out of bounds".to_string(),
+                                        stack_trace: self.generate_stack_trace(&task, &frame),
+                                    });
+                                }
+                                task.registers[ptr] = task.registers[base + val_reg].clone();
+                            } else {
+                                return Err(RuntimeError {
+                                    message: "Dereference-assigning a non-reference value".to_string(),
+                                    stack_trace: self.generate_stack_trace(&task, &frame),
+                                });
+                            }
+                        }
                         Opcode::MakeStruct(dest, field_count, first_field_reg) => {
                             let mut map = Vec::new();
                             for i in 0..field_count {

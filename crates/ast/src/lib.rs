@@ -142,6 +142,9 @@ pub enum Stmt {
         span: Span,
         doc_comment: Option<String>,
         attributes: Vec<String>,
+        effects: Vec<String>,
+        requires: Vec<Expr>,
+        ensures: Vec<Expr>,
     },
     While {
         condition: Expr,
@@ -590,7 +593,7 @@ impl Stmt {
             },
             Stmt::Expr(expr) => Stmt::Expr(expr.substitute(args)),
             Stmt::Print(expr, span) => Stmt::Print(expr.substitute(args), *span),
-            Stmt::Function { name, type_params, parameters, return_type, is_async, body, span, doc_comment, attributes } => Stmt::Function {
+            Stmt::Function { name, type_params, parameters, return_type, is_async, body, span, doc_comment, attributes, effects, requires, ensures } => Stmt::Function {
                 name: name.clone(),
                 type_params: type_params.clone(),
                 parameters: parameters.clone(),
@@ -600,6 +603,9 @@ impl Stmt {
                 span: *span,
                 doc_comment: doc_comment.clone(),
                 attributes: attributes.clone(),
+                effects: effects.clone(),
+                requires: requires.iter().map(|e| e.substitute(args)).collect(),
+                ensures: ensures.iter().map(|e| e.substitute(args)).collect(),
             },
             Stmt::While { condition, body, span } => Stmt::While {
                 condition: condition.substitute(args),
@@ -878,7 +884,7 @@ impl Stmt {
             },
             Stmt::Expr(expr) => Stmt::Expr(expr.monomorphize(type_bindings, id)),
             Stmt::Print(expr, span) => Stmt::Print(expr.monomorphize(type_bindings, id), span.with_id(id)),
-            Stmt::Function { name, type_params: _, parameters, return_type, is_async, body, span, doc_comment, attributes } => Stmt::Function {
+            Stmt::Function { name, type_params: _, parameters, return_type, is_async, body, span, doc_comment, attributes, effects, requires, ensures } => Stmt::Function {
                 name: name.clone(), // will be renamed by caller if needed
                 type_params: vec![], // Monomorphized functions have no generic parameters!
                 parameters: parameters.iter().map(|p| Parameter {
@@ -892,6 +898,9 @@ impl Stmt {
                 span: span.with_id(id),
                 doc_comment: doc_comment.clone(),
                 attributes: attributes.clone(),
+                effects: effects.clone(),
+                requires: requires.iter().map(|e| e.monomorphize(type_bindings, id)).collect(),
+                ensures: ensures.iter().map(|e| e.monomorphize(type_bindings, id)).collect(),
             },
             Stmt::While { condition, body, span } => Stmt::While {
                 condition: condition.monomorphize(type_bindings, id),

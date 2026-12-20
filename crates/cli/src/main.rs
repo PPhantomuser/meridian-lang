@@ -586,12 +586,62 @@ fn main() {
                         | ((*allow_run as u64) << 2)
                         | ((*allow_ffi as u64) << 3)
                 };
-                let aot = meridian_backend_cranelift::AOTCompiler::new();
-                let object_bytes = match aot.compile_to_object_with_caps(&program_ir, caps_mask) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        eprintln!("AOT Compilation Error: {}", e);
-                        std::process::exit(1);
+
+                // Incremental AOT build cache keyed by compiler version, target, caps, and full IR debug hash
+                let cache_dir = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join(".meridian").join("cache"));
+                let cache_key = {
+                    use sha2::{Digest, Sha256};
+                    let mut hasher = Sha256::new();
+                    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+                    hasher.update(b":");
+                    hasher.update(target.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(caps_mask.to_le_bytes());
+                    hasher.update(b":");
+                    hasher.update(format!("{:?}", program_ir.main_chunk.instructions).as_bytes());
+                    hasher.update(format!("{:?}", program_ir.main_chunk.constants).as_bytes());
+                    let mut fn_names: Vec<&String> = program_ir.functions.keys().collect();
+                    fn_names.sort();
+                    for name in fn_names {
+                        if let Some((chunk, is_async, argc)) = program_ir.functions.get(name) {
+                            hasher.update(name.as_bytes());
+                            hasher.update([*is_async as u8]);
+                            hasher.update((*argc as u64).to_le_bytes());
+                            hasher.update(format!("{:?}", chunk.instructions).as_bytes());
+                            hasher.update(format!("{:?}", chunk.constants).as_bytes());
+                        }
+                    }
+                    hex::encode(hasher.finalize())
+                };
+                let cached_obj = cache_dir.as_ref().map(|d| d.join(format!("{}.o", cache_key)));
+                let object_bytes = if let Some(ref cpath) = cached_obj {
+                    if let Ok(bytes) = fs::read(cpath) {
+                        bytes
+                    } else {
+                        let aot = meridian_backend_cranelift::AOTCompiler::new();
+                        let bytes = match aot.compile_to_object_with_caps(&program_ir, caps_mask) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                eprintln!("AOT Compilation Error: {}", e);
+                                std::process::exit(1);
+                            }
+                        };
+                        if let Some(ref d) = cache_dir {
+                            let _ = fs::create_dir_all(d);
+                            let _ = fs::write(cpath, &bytes);
+                        }
+                        bytes
+                    }
+                } else {
+                    let aot = meridian_backend_cranelift::AOTCompiler::new();
+                    match aot.compile_to_object_with_caps(&program_ir, caps_mask) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("AOT Compilation Error: {}", e);
+                            std::process::exit(1);
+                        }
                     }
                 };
                 let obj_path = entry_file.with_extension("o");

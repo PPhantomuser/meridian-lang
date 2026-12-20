@@ -18,6 +18,8 @@ TOOLS/
 dist/
 book&skills/
 problems_to_be_solved/
+docssssssss/
+references/
 *.vsix
 audit_tests/*.o
 MERIDIAN_MASTER_BLUEPRINT.md

@@ -80,6 +80,8 @@ pub struct SemanticAnalyzer {
     monomorphized_stmts: Vec<Stmt>,
 
     current_function_return_type: Option<Type>,
+    current_function_effects: Option<Vec<String>>,
+    function_effects: HashMap<String, Vec<String>>,
     current_impl_target: Option<String>,
     in_loop_depth: usize,
     macro_expansion_depth: usize,
@@ -114,6 +116,8 @@ impl SemanticAnalyzer {
             monomorphized_stmts: Vec::new(),
             next_monomorphize_id: 1,
             current_function_return_type: None,
+            current_function_effects: None,
+            function_effects: HashMap::new(),
             current_impl_target: None,
             in_loop_depth: 0,
             macro_expansion_depth: 0,
@@ -445,6 +449,11 @@ impl SemanticAnalyzer {
                     self.resolved_names.insert(span, "__builtin_unwrap_or".to_string());
                     Some(inner.as_ref().clone())
                 }
+                "unwrap" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "__builtin_unwrap".to_string());
+                    Some(inner.as_ref().clone())
+                }
                 _ => None,
             },
             Type::Result(ok_ty, _) => match method_name {
@@ -471,6 +480,11 @@ impl SemanticAnalyzer {
                         ));
                     }
                     self.resolved_names.insert(span, "__builtin_unwrap_or".to_string());
+                    Some(ok_ty.as_ref().clone())
+                }
+                "unwrap" => {
+                    self.check_builtin_arity(method_name, 0, arg_types.len(), span);
+                    self.resolved_names.insert(span, "__builtin_unwrap".to_string());
                     Some(ok_ty.as_ref().clone())
                 }
                 _ => None,
@@ -1038,7 +1052,7 @@ impl SemanticAnalyzer {
             Stmt::Expr(expr) => {
                 self.analyze_expression(expr);
             }
-            Stmt::Function { name, type_params, parameters, return_type, is_async, body, span, doc_comment: _, attributes: _ } => {
+            Stmt::Function { name, type_params, parameters, return_type, is_async, body, span, doc_comment: _, attributes: _, effects, requires, ensures } => {
                 if !type_params.is_empty() {
                     return;
                 }
@@ -1050,6 +1064,23 @@ impl SemanticAnalyzer {
                 }
                 let mut resolved_return_type = return_type.clone();
                 self.resolve_type(&mut resolved_return_type, *span);
+
+                // Validate opt-in effect annotations (!fs, !net, !run, !ffi)
+                const VALID_EFFECTS: [&str; 4] = ["fs", "net", "run", "ffi"];
+                for eff in effects {
+                    if !VALID_EFFECTS.contains(&eff.as_str()) {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("Unknown effect annotation '!{}' (expected !fs, !net, !run, or !ffi)", eff),
+                            "MER0161".to_string(),
+                            *span,
+                            DiagnosticCategory::Semantic,
+                            Some("Valid effect annotations are: !fs, !net, !run, !ffi.".to_string()),
+                        ));
+                    }
+                }
+                if !effects.is_empty() {
+                    self.function_effects.insert(name.clone(), effects.clone());
+                }
 
                 let mut ref_param_count = 0;
                 for param in &resolved_parameters {
@@ -1085,12 +1116,51 @@ impl SemanticAnalyzer {
                     self.declare_variable(param.name.clone(), param.ty.clone(), false, param.span);
                 }
 
+                // Type-check opt-in `requires` preconditions (must be Bool)
+                for req in requires {
+                    let req_ty = self.analyze_expression(req);
+                    if !self.types_compatible(&Type::Bool, &req_ty) {
+                        self.diagnostics.push(Diagnostic::new(
+                            format!("'requires' contract must evaluate to Bool, found {:?}", req_ty),
+                            "MER0162".to_string(),
+                            req.span(),
+                            DiagnosticCategory::Type,
+                            None,
+                        ));
+                    }
+                }
+
                 let prev_ret_ty = self.current_function_return_type.clone();
+                let prev_effects = self.current_function_effects.clone();
                 let prev_unsafe = self.in_unsafe_block;
                 self.in_unsafe_block = false;
                 self.current_function_return_type = Some(resolved_return_type.clone());
+                self.current_function_effects = if effects.is_empty() {
+                    None
+                } else {
+                    Some(effects.clone())
+                };
                 
                 let actual_return_type = self.analyze_expression(body);
+
+                // Type-check opt-in `ensures` postconditions (with `result` bound)
+                if !ensures.is_empty() {
+                    self.enter_scope();
+                    self.declare_variable("result".to_string(), resolved_return_type.clone(), false, *span);
+                    for ens in ensures {
+                        let ens_ty = self.analyze_expression(ens);
+                        if !self.types_compatible(&Type::Bool, &ens_ty) {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("'ensures' contract must evaluate to Bool, found {:?}", ens_ty),
+                                "MER0163".to_string(),
+                                ens.span(),
+                                DiagnosticCategory::Type,
+                                None,
+                            ));
+                        }
+                    }
+                    self.exit_scope();
+                }
                 
                 let expected_ty = if *is_async {
                     if let Type::Future(inner) = &resolved_return_type {
@@ -1124,6 +1194,7 @@ impl SemanticAnalyzer {
                 
                 self.exit_scope();
                 self.current_function_return_type = prev_ret_ty;
+                self.current_function_effects = prev_effects;
                 self.in_unsafe_block = prev_unsafe;
             }
             Stmt::While { condition, body, .. } => {
@@ -1148,6 +1219,8 @@ impl SemanticAnalyzer {
                     Type::Int
                 } else if self.types_compatible(&Type::Number, &iter_ty) {
                     Type::Number
+                } else if let Type::Array(elem_ty) = &iter_ty {
+                    elem_ty.as_ref().clone()
                 } else {
                     self.diagnostics.push(Diagnostic::new(
                         format!("Cannot iterate over type {:?}", iter_ty),
@@ -1581,13 +1654,46 @@ impl SemanticAnalyzer {
                             None,
                         ));
                     }
+                } else if let Expr::Dereference { expr: inner_ptr, .. } = &**target {
+                    let ptr_ty = self.analyze_expression(inner_ptr);
+                    match ptr_ty {
+                        Type::Reference(inner, is_mut) => {
+                            if !is_mut {
+                                self.diagnostics.push(Diagnostic::new(
+                                    "Cannot assign through an immutable reference '&T'".to_string(),
+                                    "MER0156".to_string(),
+                                    *span,
+                                    DiagnosticCategory::Semantic,
+                                    Some("Use a mutable reference '&mut T' to mutate through a pointer.".to_string()),
+                                ));
+                            } else if !self.types_compatible(&inner, &val_ty) {
+                                self.diagnostics.push(Diagnostic::new(
+                                    format!("Type mismatch: cannot assign type {:?} through reference to {:?}", val_ty, inner),
+                                    "MER0102".to_string(),
+                                    *span,
+                                    DiagnosticCategory::Type,
+                                    None,
+                                ));
+                            }
+                        }
+                        Type::Error | Type::Unknown => {}
+                        _ => {
+                            self.diagnostics.push(Diagnostic::new(
+                                format!("Cannot dereference-assign non-reference type {:?}", ptr_ty),
+                                "MER0108".to_string(),
+                                target.span(),
+                                DiagnosticCategory::Type,
+                                Some("Only '&mut T' references can be assigned with '*ptr = value'.".to_string()),
+                            ));
+                        }
+                    }
                 } else {
                     self.diagnostics.push(Diagnostic::new(
                         "Invalid left-hand side of assignment".to_string(),
                         "MER0108".to_string(),
                         target.span(),
                         DiagnosticCategory::Syntax,
-                        Some("The target of an assignment must be a variable identifier.".to_string()),
+                        Some("The target of an assignment must be a variable identifier, array index, or dereferenced '&mut' reference.".to_string()),
                     ));
                 }
                 
@@ -1690,6 +1796,46 @@ impl SemanticAnalyzer {
                         let needs_ffi = ["dlopen", "dlsym", "dlcall", "py_eval", "py_call"];
                         
                         let has_all = self.capabilities.contains("--allow-all");
+
+                        // Opt-in effect annotation check: if current function declares !effects,
+                        // ensure called builtins/functions only use declared effects.
+                        if let Some(declared_effects) = self.current_function_effects.clone() {
+                            let required_eff = if needs_net.contains(&name.as_str()) {
+                                Some("net")
+                            } else if needs_fs.contains(&name.as_str()) {
+                                Some("fs")
+                            } else if needs_run.contains(&name.as_str()) {
+                                Some("run")
+                            } else if needs_ffi.contains(&name.as_str()) {
+                                Some("ffi")
+                            } else {
+                                None
+                            };
+                            if let Some(eff) = required_eff {
+                                if !declared_effects.iter().any(|e| e == eff) {
+                                    self.diagnostics.push(Diagnostic::new(
+                                        format!("Call to '{}' uses effect '!{}' which is not declared on this function", name, eff),
+                                        "MER0160".to_string(),
+                                        *span,
+                                        DiagnosticCategory::Semantic,
+                                        Some(format!("Add '!{}' to the enclosing function signature.", eff)),
+                                    ));
+                                }
+                            }
+                            if let Some(callee_effects) = self.function_effects.get(name).cloned() {
+                                for eff in callee_effects {
+                                    if !declared_effects.iter().any(|e| e == &eff) {
+                                        self.diagnostics.push(Diagnostic::new(
+                                            format!("Call to '{}' requires effect '!{}' which is not declared on this function", name, eff),
+                                            "MER0160".to_string(),
+                                            *span,
+                                            DiagnosticCategory::Semantic,
+                                            Some(format!("Add '!{}' to the enclosing function signature.", eff)),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         
                         if needs_net.contains(&name.as_str()) && !has_all && !self.capabilities.contains("--allow-net") {
                             self.diagnostics.push(Diagnostic::new(

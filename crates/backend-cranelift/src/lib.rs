@@ -381,7 +381,7 @@ impl JITCompiler {
                 Opcode::Borrow(_, _) => {
                     unimplemented!("Borrow not yet supported in Cranelift backend. Requires StackSlots.");
                 }
-                Opcode::Dereference(_, _) => {
+                Opcode::Dereference(_, _) | Opcode::DerefAssign(_, _) => {
                     unimplemented!("Dereference not yet supported in Cranelift backend. Requires memory loads.");
                 }
                 Opcode::AsyncCall(_, _, _, _) | Opcode::Await(_, _) | Opcode::Spawn(_, _) => {

@@ -36,6 +36,7 @@ pub enum Opcode {
     Print(Register, PrintType),             // src, print_type
     Borrow(Register, Register),        // dest, src_reg
     Dereference(Register, Register),   // dest, src_reg
+    DerefAssign(Register, Register),   // ptr_reg, val_reg (no dest)
     AsyncCall(Register, String, Register, usize), // dest, func, arg_start, count
     Await(Register, Register),         // dest, src_future
     Spawn(Register, Register),         // dest, src_future
@@ -105,6 +106,7 @@ pub struct Compiler {
     type_map: HashMap<meridian_diagnostics::Span, meridian_ast::Type>,
     resolved_names: HashMap<meridian_diagnostics::Span, String>,
     auto_borrows: std::collections::HashSet<meridian_diagnostics::Span>,
+    current_ensures: Vec<Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +139,7 @@ impl Compiler {
             type_map,
             resolved_names,
             auto_borrows,
+            current_ensures: Vec::new(),
         }
     }
 
@@ -180,10 +183,11 @@ impl Compiler {
         }
 
         for (mangled_name, stmt) in function_stmts {
-            if let Stmt::Function { parameters, is_async, body, .. } = stmt {
+            if let Stmt::Function { parameters, is_async, body, requires, ensures, .. } = stmt {
                 let saved_chunk = std::mem::take(&mut self.current_chunk);
                 let saved_next_reg = self.next_reg;
                 let saved_locals = std::mem::take(&mut self.locals);
+                let saved_ensures = std::mem::take(&mut self.current_ensures);
 
                 self.next_reg = 0;
                 for param in parameters {
@@ -191,7 +195,14 @@ impl Compiler {
                     self.locals.insert(param.name.clone(), reg);
                 }
 
+                // Emit runtime guards for opt-in `requires` preconditions
+                for req in requires {
+                    self.emit_contract_guard(req, "Contract failed: requires");
+                }
+
+                self.current_ensures = ensures.clone();
                 let ret_reg = self.compile_expr(body);
+                self.emit_ensures_guards(ret_reg);
                 self.current_chunk.instructions.push(Opcode::Return(ret_reg));
 
                 let compiled_fn = std::mem::take(&mut self.current_chunk);
@@ -200,6 +211,7 @@ impl Compiler {
                 self.current_chunk = saved_chunk;
                 self.next_reg = saved_next_reg;
                 self.locals = saved_locals;
+                self.current_ensures = saved_ensures;
                 self.loop_contexts = Vec::new(); // functions don't inherit loop context
             }
         }
@@ -306,64 +318,112 @@ impl Compiler {
                 }
             }
             Stmt::For { iterator, iterable, body, .. } => {
-                let (start_expr, end_expr, inclusive) = if let Expr::Range { start, end, inclusive, .. } = iterable {
-                    (start, end, *inclusive)
-                } else {
-                    unimplemented!("Only Range is supported in for loops for now");
-                };
-                
-                let start_reg = self.compile_expr(start_expr);
-                let end_reg = self.compile_expr(end_expr);
-                let is_float = self.type_map.get(&start_expr.span()) == Some(&Type::Number)
-                    || self.type_map.get(&end_expr.span()) == Some(&Type::Number);
-                
-                let saved_locals = self.locals.clone();
-                let iter_reg = self.alloc_reg();
-                self.locals.insert(iterator.clone(), iter_reg);
-                self.current_chunk.instructions.push(Opcode::Move(iter_reg, start_reg));
-                
-                let loop_start_offset = self.current_chunk.instructions.len();
-                
-                // condition: iter < end (or <= if inclusive)
-                let cond_reg = self.alloc_reg();
-                if inclusive {
-                    self.current_chunk.instructions.push(Opcode::Le(cond_reg, iter_reg, end_reg, is_float));
-                } else {
-                    self.current_chunk.instructions.push(Opcode::Lt(cond_reg, iter_reg, end_reg, is_float));
-                }
-                
-                let jump_if_false_idx = self.current_chunk.instructions.len();
-                self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0)); // patch later
-                
-                self.loop_contexts.push(LoopContext {
-                    break_patches: Vec::new(),
-                    continue_patches: Vec::new(),
-                });
-                
-                self.compile_expr(body);
-                
-                let continue_offset = self.current_chunk.instructions.len();
-                let loop_ctx = self.loop_contexts.pop().unwrap();
-                for patch_idx in loop_ctx.continue_patches {
-                    self.current_chunk.instructions[patch_idx] = Opcode::Jump(continue_offset);
-                }
+                if let Expr::Range { start, end, inclusive, .. } = iterable {
+                    let start_reg = self.compile_expr(start);
+                    let end_reg = self.compile_expr(end);
+                    let is_float = self.type_map.get(&start.span()) == Some(&Type::Number)
+                        || self.type_map.get(&end.span()) == Some(&Type::Number);
 
-                // increment iter
-                let one_const = if is_float { ConstValue::Number(1.0) } else { ConstValue::Int(1) };
-                let one_idx = self.current_chunk.add_constant(one_const);
-                let one_reg = self.alloc_reg();
-                self.current_chunk.instructions.push(Opcode::LoadConst(one_reg, one_idx));
-                self.current_chunk.instructions.push(Opcode::Add(iter_reg, iter_reg, one_reg, is_float));
-                
-                self.current_chunk.instructions.push(Opcode::Jump(loop_start_offset));
-                
-                let end_offset = self.current_chunk.instructions.len();
-                self.current_chunk.instructions[jump_if_false_idx] = Opcode::JumpIfFalse(cond_reg, end_offset);
-                
-                for patch_idx in loop_ctx.break_patches {
-                    self.current_chunk.instructions[patch_idx] = Opcode::Jump(end_offset);
+                    let saved_locals = self.locals.clone();
+                    let iter_reg = self.alloc_reg();
+                    self.locals.insert(iterator.clone(), iter_reg);
+                    self.current_chunk.instructions.push(Opcode::Move(iter_reg, start_reg));
+
+                    let loop_start_offset = self.current_chunk.instructions.len();
+
+                    // condition: iter < end (or <= if inclusive)
+                    let cond_reg = self.alloc_reg();
+                    if *inclusive {
+                        self.current_chunk.instructions.push(Opcode::Le(cond_reg, iter_reg, end_reg, is_float));
+                    } else {
+                        self.current_chunk.instructions.push(Opcode::Lt(cond_reg, iter_reg, end_reg, is_float));
+                    }
+
+                    let jump_if_false_idx = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0)); // patch later
+
+                    self.loop_contexts.push(LoopContext {
+                        break_patches: Vec::new(),
+                        continue_patches: Vec::new(),
+                    });
+
+                    self.compile_expr(body);
+
+                    let continue_offset = self.current_chunk.instructions.len();
+                    let loop_ctx = self.loop_contexts.pop().unwrap();
+                    for patch_idx in loop_ctx.continue_patches {
+                        self.current_chunk.instructions[patch_idx] = Opcode::Jump(continue_offset);
+                    }
+
+                    // increment iter
+                    let one_const = if is_float { ConstValue::Number(1.0) } else { ConstValue::Int(1) };
+                    let one_idx = self.current_chunk.add_constant(one_const);
+                    let one_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(one_reg, one_idx));
+                    self.current_chunk.instructions.push(Opcode::Add(iter_reg, iter_reg, one_reg, is_float));
+
+                    self.current_chunk.instructions.push(Opcode::Jump(loop_start_offset));
+
+                    let end_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_if_false_idx] = Opcode::JumpIfFalse(cond_reg, end_offset);
+
+                    for patch_idx in loop_ctx.break_patches {
+                        self.current_chunk.instructions[patch_idx] = Opcode::Jump(end_offset);
+                    }
+                    self.locals = saved_locals;
+                } else {
+                    // Array iteration: for item in arr
+                    let arr_reg = self.compile_expr(iterable);
+                    let len_arg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(len_arg, arr_reg));
+                    let len_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Call(len_reg, "len".to_string(), len_arg, 1));
+
+                    let zero_idx = self.current_chunk.add_constant(ConstValue::Int(0));
+                    let idx_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(idx_reg, zero_idx));
+
+                    let one_idx = self.current_chunk.add_constant(ConstValue::Int(1));
+                    let one_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(one_reg, one_idx));
+
+                    let saved_locals = self.locals.clone();
+                    let iter_reg = self.alloc_reg();
+                    self.locals.insert(iterator.clone(), iter_reg);
+
+                    let loop_start_offset = self.current_chunk.instructions.len();
+                    let cond_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Lt(cond_reg, idx_reg, len_reg, false));
+
+                    let jump_if_false_idx = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0));
+
+                    self.current_chunk.instructions.push(Opcode::ArrayIndex(iter_reg, arr_reg, idx_reg));
+
+                    self.loop_contexts.push(LoopContext {
+                        break_patches: Vec::new(),
+                        continue_patches: Vec::new(),
+                    });
+
+                    self.compile_expr(body);
+
+                    let continue_offset = self.current_chunk.instructions.len();
+                    let loop_ctx = self.loop_contexts.pop().unwrap();
+                    for patch_idx in loop_ctx.continue_patches {
+                        self.current_chunk.instructions[patch_idx] = Opcode::Jump(continue_offset);
+                    }
+
+                    self.current_chunk.instructions.push(Opcode::Add(idx_reg, idx_reg, one_reg, false));
+                    self.current_chunk.instructions.push(Opcode::Jump(loop_start_offset));
+
+                    let end_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_if_false_idx] = Opcode::JumpIfFalse(cond_reg, end_offset);
+
+                    for patch_idx in loop_ctx.break_patches {
+                        self.current_chunk.instructions[patch_idx] = Opcode::Jump(end_offset);
+                    }
+                    self.locals = saved_locals;
                 }
-                self.locals = saved_locals;
             }
             Stmt::Break(_) => {
                 let jump_idx = self.current_chunk.instructions.len();
@@ -388,6 +448,7 @@ impl Compiler {
                     self.current_chunk.instructions.push(Opcode::LoadConst(reg, idx));
                     reg
                 };
+                self.emit_ensures_guards(ret_reg);
                 self.current_chunk.instructions.push(Opcode::Return(ret_reg));
             }
             Stmt::Function { .. } | Stmt::Import(_, _) | Stmt::ExternBlock { .. } | Stmt::StructDef { .. } | Stmt::EnumDef { .. } | Stmt::Impl { .. } => {}
@@ -395,6 +456,42 @@ impl Compiler {
                 self.program_ir.macros.insert(name.clone(), (parameters.clone(), body.clone()));
             }
         }
+    }
+
+    fn emit_contract_guard(&mut self, cond_expr: &Expr, message: &str) {
+        let cond_reg = self.compile_expr(cond_expr);
+        let jump_if_false = self.current_chunk.instructions.len();
+        self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0));
+        let jump_ok = self.current_chunk.instructions.len();
+        self.current_chunk.instructions.push(Opcode::Jump(0));
+
+        let fail_offset = self.current_chunk.instructions.len();
+        self.current_chunk.instructions[jump_if_false] = Opcode::JumpIfFalse(cond_reg, fail_offset);
+        let msg_idx = self.current_chunk.add_constant(ConstValue::String(message.to_string()));
+        let msg_reg = self.alloc_reg();
+        self.current_chunk.instructions.push(Opcode::LoadConst(msg_reg, msg_idx));
+        self.current_chunk.instructions.push(Opcode::Print(msg_reg, PrintType::String));
+        let false_idx = self.current_chunk.add_constant(ConstValue::Bool(false));
+        let false_reg = self.alloc_reg();
+        self.current_chunk.instructions.push(Opcode::LoadConst(false_reg, false_idx));
+        let assert_dest = self.alloc_reg();
+        self.current_chunk.instructions.push(Opcode::Call(assert_dest, "assert".to_string(), false_reg, 1));
+
+        let ok_offset = self.current_chunk.instructions.len();
+        self.current_chunk.instructions[jump_ok] = Opcode::Jump(ok_offset);
+    }
+
+    fn emit_ensures_guards(&mut self, ret_reg: Register) {
+        if self.current_ensures.is_empty() {
+            return;
+        }
+        let ensures = self.current_ensures.clone();
+        let saved_locals = self.locals.clone();
+        self.locals.insert("result".to_string(), ret_reg);
+        for ens in &ensures {
+            self.emit_contract_guard(ens, "Contract failed: ensures");
+        }
+        self.locals = saved_locals;
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Register {
@@ -582,6 +679,33 @@ impl Compiler {
                     let else_offset = self.current_chunk.instructions.len();
                     self.current_chunk.instructions[jump_if_false] = Opcode::JumpIfFalse(check_reg, else_offset);
                     self.current_chunk.instructions.push(Opcode::Move(dest, arg_regs[1]));
+                    let end_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_end] = Opcode::Jump(end_offset);
+                    return dest;
+                }
+                if actual_name == "__builtin_unwrap" {
+                    let check_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::CheckEnum(check_reg, obj_reg, 0));
+                    let jump_if_false = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::JumpIfFalse(check_reg, 0));
+                    let extracted = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::ExtractEnum(extracted, obj_reg, 1));
+                    self.current_chunk.instructions.push(Opcode::Move(dest, extracted));
+                    let jump_end = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::Jump(0));
+                    let else_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_if_false] = Opcode::JumpIfFalse(check_reg, else_offset);
+                    let false_idx = self.current_chunk.add_constant(ConstValue::Bool(false));
+                    let false_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(false_reg, false_idx));
+                    let msg_idx = self.current_chunk.add_constant(ConstValue::String("Panic: called .unwrap() on None or Err".to_string()));
+                    let msg_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(msg_reg, msg_idx));
+                    let print_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(print_reg, msg_reg));
+                    self.current_chunk.instructions.push(Opcode::Print(print_reg, PrintType::String));
+                    let assert_dest = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Call(assert_dest, "assert".to_string(), false_reg, 1));
                     let end_offset = self.current_chunk.instructions.len();
                     self.current_chunk.instructions[jump_end] = Opcode::Jump(end_offset);
                     return dest;
@@ -965,8 +1089,13 @@ impl Compiler {
                     let val_reg = self.compile_expr(value);
                     self.current_chunk.instructions.push(Opcode::ArrayAssign(obj_reg, idx_reg, val_reg));
                     val_reg
+                } else if let Expr::Dereference { expr, .. } = &**target {
+                    let ptr_reg = self.compile_expr(expr);
+                    let val_reg = self.compile_expr(value);
+                    self.current_chunk.instructions.push(Opcode::DerefAssign(ptr_reg, val_reg));
+                    val_reg
                 } else {
-                    unimplemented!("Can only assign to identifiers or array indices");
+                    unimplemented!("Can only assign to identifiers, array indices, or dereferenced references");
                 }
             }
             Expr::Block(statements, _) => {

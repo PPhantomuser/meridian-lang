@@ -160,11 +160,12 @@ impl AOTCompiler {
             self.functions.insert(name.clone(), func_id);
         }
 
-        let runtime_builtins: [(&str, &str, usize); 21] = [
+        let runtime_builtins: &[(&str, &str, usize)] = &[
             ("assert", "meridian_assert_i64", 1),
             ("assert_eq", "meridian_assert_eq_i64", 2),
             ("assert_eq_str", "meridian_assert_eq_str", 2),
             ("array_len", "meridian_array_len", 1),
+            ("len", "meridian_array_len", 1),
             ("array_push", "meridian_array_push", 2),
             ("array_pop", "meridian_array_pop", 1),
             ("string_len", "meridian_string_len", 1),
@@ -183,7 +184,7 @@ impl AOTCompiler {
             ("vecdeque_new", "meridian_vecdeque_new", 0),
             ("vecdeque_push_back", "meridian_vecdeque_push_back", 2),
         ];
-        for (mer_name, c_name, argc) in runtime_builtins {
+        for &(mer_name, c_name, argc) in runtime_builtins {
             if !self.functions.contains_key(mer_name) {
                 let mut sig = self.module.make_signature();
                 for _ in 0..argc {
@@ -569,6 +570,11 @@ impl AOTCompiler {
                     let val_i64 = builder.ins().load(types::I64, MemFlags::new(), ptr, 0);
                     store_reg(&mut builder, &borrow_slots, *dest, val_i64);
                 }
+                Opcode::DerefAssign(ptr_reg, val_reg) => {
+                    let ptr = load_reg(&mut builder, &borrow_slots, *ptr_reg);
+                    let val_i64 = load_reg(&mut builder, &borrow_slots, *val_reg);
+                    builder.ins().store(MemFlags::new(), val_i64, ptr, 0);
+                }
                 Opcode::Eq(dest, left, right, is_float) => {
                     let l_i64 = load_reg(&mut builder, &borrow_slots, *left);
                     let r_i64 = load_reg(&mut builder, &borrow_slots, *right);
@@ -937,6 +943,7 @@ fn max_register_in_chunk(chunk: &Chunk) -> usize {
             | Opcode::CastNumber(d, s)
             | Opcode::Borrow(d, s)
             | Opcode::Dereference(d, s)
+            | Opcode::DerefAssign(d, s)
             | Opcode::Await(d, s)
             | Opcode::Spawn(d, s)
             | Opcode::CheckEnum(d, s, _)

@@ -547,6 +547,9 @@ impl<'a> Parser<'a> {
                 span: self.current_token.span,
                 doc_comment,
                 attributes,
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
             });
         }
 
@@ -935,6 +938,49 @@ impl<'a> Parser<'a> {
             return_type = self.parse_type_annotation()?;
         }
 
+        // Optional opt-in effect annotations: !fs !net !run !ffi
+        let mut effects = Vec::new();
+        while self.current_token.kind == TokenKind::Bang {
+            self.advance(); // consume '!'
+            if let TokenKind::Identifier(eff) = &self.current_token.kind {
+                effects.push(eff.clone());
+                self.advance();
+                if self.current_token.kind == TokenKind::Comma {
+                    self.advance();
+                }
+            } else {
+                self.diagnostics.push(Diagnostic::new(
+                    "Expected effect name (fs, net, run, ffi) after '!'".to_string(),
+                    "MER0026".to_string(),
+                    self.current_token.span,
+                    DiagnosticCategory::Syntax,
+                    None,
+                ));
+                break;
+            }
+        }
+
+        // Optional lightweight contracts: requires <expr> / ensures <expr>
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        loop {
+            match &self.current_token.kind {
+                TokenKind::Identifier(kw) if kw == "requires" => {
+                    self.advance();
+                    if let Some(expr) = self.parse_expression_impl(0, false) {
+                        requires.push(expr);
+                    }
+                }
+                TokenKind::Identifier(kw) if kw == "ensures" => {
+                    self.advance();
+                    if let Some(expr) = self.parse_expression_impl(0, false) {
+                        ensures.push(expr);
+                    }
+                }
+                _ => break,
+            }
+        }
+
         let mut body = Expr::Block(vec![], Span::new(start_span.start, self.current_token.span.end)); // empty block for extern
         if self.current_token.kind == TokenKind::LBrace {
             body = self.parse_block_expression()?;
@@ -963,6 +1009,9 @@ impl<'a> Parser<'a> {
             span: Span::new(start_span.start, end_span.end),
             doc_comment,
             attributes,
+            effects,
+            requires,
+            ensures,
         })
     }
 
