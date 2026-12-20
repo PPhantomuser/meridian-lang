@@ -71,7 +71,7 @@ jobs:
           fi
           if [ -n "${{ matrix.pkg_asset }}" ]; then
             chmod +x packaging/macos/build_pkg.sh
-            ./packaging/macos/build_pkg.sh "0.2.2" "release_assets/${{ matrix.asset_name }}" "release_assets/${{ matrix.runtime_asset }}" "release_assets/${{ matrix.pkg_asset }}"
+            ./packaging/macos/build_pkg.sh "0.3.0" "release_assets/${{ matrix.asset_name }}" "release_assets/${{ matrix.runtime_asset }}" "release_assets/${{ matrix.pkg_asset }}"
           fi
 
       - name: Upload Release Assets
