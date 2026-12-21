@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 pub mod crypto;
 pub mod net_db;
+pub mod net_v040;
 pub mod py_bridge;
 pub mod regex_lite;
 pub mod time_ext;
@@ -429,6 +430,8 @@ pub extern "C" fn meridian_time_now_ms() -> i64 {
 enum AotJsonValue {
     Str(String),
     Int(i64),
+    Map(i64),
+    Arr(i64),
 }
 
 struct AotHashMap {
@@ -521,6 +524,10 @@ pub unsafe extern "C" fn meridian_hashmap_get(map_ptr: i64, key: *const c_char) 
             *enum_ptr = 0;
             *enum_ptr.add(1) = *n;
         },
+        Some(AotJsonValue::Map(p)) | Some(AotJsonValue::Arr(p)) => unsafe {
+            *enum_ptr = 0;
+            *enum_ptr.add(1) = *p;
+        },
         None => unsafe {
             *enum_ptr = 1;
             *enum_ptr.add(1) = 0;
@@ -562,6 +569,34 @@ pub unsafe extern "C" fn meridian_json_stringify(map_ptr: i64) -> *const c_char 
             }
             AotJsonValue::Int(n) => {
                 out.push_str(&n.to_string());
+            }
+            AotJsonValue::Map(p) => {
+                let nested = unsafe { meridian_json_stringify(*p) };
+                if !nested.is_null() {
+                    if let Ok(s) = unsafe { CStr::from_ptr(nested) }.to_str() {
+                        out.push_str(s);
+                    }
+                } else {
+                    out.push_str("null");
+                }
+            }
+            AotJsonValue::Arr(p) => {
+                let arr_ptr = *p as *const i64;
+                out.push('[');
+                if !arr_ptr.is_null() {
+                    let data_ptr = unsafe { *arr_ptr } as *const i64;
+                    let len = unsafe { *arr_ptr.add(1) };
+                    if !data_ptr.is_null() && len > 0 {
+                        for j in 0..len {
+                            if j > 0 {
+                                out.push(',');
+                            }
+                            let elem = unsafe { *data_ptr.add(j as usize) };
+                            out.push_str(&elem.to_string());
+                        }
+                    }
+                }
+                out.push(']');
             }
         }
     }
@@ -1383,14 +1418,13 @@ fn parse_json_value(bytes: &[u8], pos: &mut usize) -> Result<i64, String> {
                 } else {
                     let v_raw = parse_json_value(bytes, pos)?;
                     let slice = std::str::from_utf8(&bytes[val_start..*pos]).unwrap_or("").trim();
-                    if let Ok(n) = slice.parse::<i64>() {
+                    if slice.starts_with('{') {
+                        hm.map.insert(key, AotJsonValue::Map(v_raw));
+                    } else if slice.starts_with('[') {
+                        hm.map.insert(key, AotJsonValue::Arr(v_raw));
+                    } else if let Ok(n) = slice.parse::<i64>() {
                         hm.map.insert(key, AotJsonValue::Int(n));
-                    } else if slice == "true"
-                        || slice == "false"
-                        || slice == "null"
-                        || slice.starts_with('{')
-                        || slice.starts_with('[')
-                    {
+                    } else if slice == "true" || slice == "false" || slice == "null" {
                         hm.map.insert(key, AotJsonValue::Str(slice.to_string()));
                     } else {
                         hm.map.insert(key, AotJsonValue::Int(v_raw));
@@ -1729,6 +1763,127 @@ pub unsafe extern "C" fn meridian_tcp_write(stream_ptr: i64, data: *const c_char
         .write_all(s.as_bytes())
         .map(|_| 1)
         .map_err(|e| e.to_string());
+    result_to_enum_ptr(res)
+}
+
+static WEAK_NEXT_ID: AtomicI64 = AtomicI64::new(1);
+static WEAK_TABLE: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
+
+fn weak_table() -> &'static Mutex<HashMap<i64, i64>> {
+    WEAK_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Creates a weak handle pointing to `target_ptr` so cycles can be broken explicitly.
+#[no_mangle]
+pub extern "C" fn meridian_weak_new(target_ptr: i64) -> i64 {
+    if target_ptr == 0 {
+        return 0;
+    }
+    let id = WEAK_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut tbl) = weak_table().lock() {
+        tbl.insert(id, target_ptr);
+    }
+    id
+}
+
+/// Upgrades a weak handle to `Option<T>` (`Some(ptr)` if still alive, `None` if cleared).
+#[no_mangle]
+pub extern "C" fn meridian_weak_upgrade(weak_id: i64) -> i64 {
+    let enum_ptr = unsafe { meridian_alloc(16) } as *mut i64;
+    let found = if weak_id == 0 {
+        None
+    } else {
+        weak_table().lock().ok().and_then(|t| t.get(&weak_id).copied())
+    };
+    match found {
+        Some(ptr) => unsafe {
+            *enum_ptr = 0; // Some
+            *enum_ptr.add(1) = ptr;
+        },
+        None => unsafe {
+            *enum_ptr = 1; // None
+            *enum_ptr.add(1) = 0;
+        },
+    }
+    enum_ptr as i64
+}
+
+/// Clears a weak handle so future `weak_upgrade` calls return `None`.
+#[no_mangle]
+pub extern "C" fn meridian_weak_drop(weak_id: i64) -> i64 {
+    if weak_id != 0 {
+        if let Ok(mut tbl) = weak_table().lock() {
+            tbl.remove(&weak_id);
+        }
+    }
+    0
+}
+
+/// Returns the ARC reference count of a heap pointer allocated via `meridian_alloc` (0 if null).
+///
+/// # Safety
+/// `ptr` must be 0 or a pointer returned by `meridian_alloc`.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_arc_refcount(ptr: i64) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    unsafe { meridian_refcount(ptr as *const u8) as i64 }
+}
+
+/// Serves one HTTP/1.1 request on `addr`, returning `Result<String, String>` (request line).
+///
+/// # Safety
+/// `addr` and `body` must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_http_serve_once(
+    addr: *const c_char,
+    status: i64,
+    body: *const c_char,
+) -> i64 {
+    if !meridian_has_cap(CAP_NET) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'http_serve_once' requires --allow-net".to_string()));
+    }
+    let a = if addr.is_null() { "" } else { unsafe { CStr::from_ptr(addr) }.to_str().unwrap_or("") };
+    let b = if body.is_null() { "" } else { unsafe { CStr::from_ptr(body) }.to_str().unwrap_or("") };
+    let res = net_v040::http_serve_once_impl(a, status, b).map(|r| alloc_c_string(&r) as i64);
+    result_to_enum_ptr(res)
+}
+
+/// Computes RFC 6455 `Sec-WebSocket-Accept` from `client_key`.
+///
+/// # Safety
+/// `client_key` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_ws_handshake(client_key: *const c_char) -> *const c_char {
+    let k = if client_key.is_null() { "" } else { unsafe { CStr::from_ptr(client_key) }.to_str().unwrap_or("") };
+    alloc_c_string(&net_v040::ws_handshake_impl(k))
+}
+
+/// Connects to a Redis RESP2 server at `addr`, returning `Result<Int, String>`.
+///
+/// # Safety
+/// `addr` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_redis_connect(addr: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_NET) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'redis_connect' requires --allow-net".to_string()));
+    }
+    let a = if addr.is_null() { "" } else { unsafe { CStr::from_ptr(addr) }.to_str().unwrap_or("") };
+    result_to_enum_ptr(net_v040::redis_connect_impl(a))
+}
+
+/// Executes a RESP2 command on a Redis connection handle, returning `Result<String, String>`.
+///
+/// # Safety
+/// `cmd` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn meridian_redis_cmd(conn: i64, cmd: *const c_char) -> i64 {
+    if !meridian_has_cap(CAP_NET) {
+        return result_to_enum_ptr(Err("PermissionDenied: 'redis_cmd' requires --allow-net".to_string()));
+    }
+    let c = if cmd.is_null() { "" } else { unsafe { CStr::from_ptr(cmd) }.to_str().unwrap_or("") };
+    let res = net_v040::redis_cmd_impl(conn, c).map(|r| alloc_c_string(&r) as i64);
     result_to_enum_ptr(res)
 }
 

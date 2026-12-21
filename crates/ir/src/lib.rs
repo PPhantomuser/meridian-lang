@@ -371,6 +371,66 @@ impl Compiler {
                         self.current_chunk.instructions[patch_idx] = Opcode::Jump(end_offset);
                     }
                     self.locals = saved_locals;
+                } else if matches!(self.type_map.get(&iterable.span()), Some(Type::String)) {
+                    // String character iteration: for ch in s
+                    let str_reg = self.compile_expr(iterable);
+                    let len_arg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(len_arg, str_reg));
+                    let len_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Call(len_reg, "string_len".to_string(), len_arg, 1));
+
+                    let zero_idx = self.current_chunk.add_constant(ConstValue::Int(0));
+                    let idx_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(idx_reg, zero_idx));
+
+                    let one_idx = self.current_chunk.add_constant(ConstValue::Int(1));
+                    let one_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::LoadConst(one_reg, one_idx));
+
+                    let saved_locals = self.locals.clone();
+                    let iter_reg = self.alloc_reg();
+                    self.locals.insert(iterator.clone(), iter_reg);
+
+                    let loop_start_offset = self.current_chunk.instructions.len();
+                    let cond_reg = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Lt(cond_reg, idx_reg, len_reg, false));
+
+                    let jump_if_false_idx = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions.push(Opcode::JumpIfFalse(cond_reg, 0));
+
+                    let next_idx = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Add(next_idx, idx_reg, one_reg, false));
+                    let arg_s = self.alloc_reg();
+                    let arg_i = self.alloc_reg();
+                    let arg_e = self.alloc_reg();
+                    self.current_chunk.instructions.push(Opcode::Move(arg_s, str_reg));
+                    self.current_chunk.instructions.push(Opcode::Move(arg_i, idx_reg));
+                    self.current_chunk.instructions.push(Opcode::Move(arg_e, next_idx));
+                    self.current_chunk.instructions.push(Opcode::Call(iter_reg, "string_substring".to_string(), arg_s, 3));
+
+                    self.loop_contexts.push(LoopContext {
+                        break_patches: Vec::new(),
+                        continue_patches: Vec::new(),
+                    });
+
+                    self.compile_expr(body);
+
+                    let continue_offset = self.current_chunk.instructions.len();
+                    let loop_ctx = self.loop_contexts.pop().unwrap();
+                    for patch_idx in loop_ctx.continue_patches {
+                        self.current_chunk.instructions[patch_idx] = Opcode::Jump(continue_offset);
+                    }
+
+                    self.current_chunk.instructions.push(Opcode::Add(idx_reg, idx_reg, one_reg, false));
+                    self.current_chunk.instructions.push(Opcode::Jump(loop_start_offset));
+
+                    let end_offset = self.current_chunk.instructions.len();
+                    self.current_chunk.instructions[jump_if_false_idx] = Opcode::JumpIfFalse(cond_reg, end_offset);
+
+                    for patch_idx in loop_ctx.break_patches {
+                        self.current_chunk.instructions[patch_idx] = Opcode::Jump(end_offset);
+                    }
+                    self.locals = saved_locals;
                 } else {
                     // Array iteration: for item in arr
                     let arr_reg = self.compile_expr(iterable);

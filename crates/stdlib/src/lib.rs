@@ -217,6 +217,35 @@ pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
     );
 
     // JSON
+    fn json_to_value(v: serde_json::Value) -> Value {
+        match v {
+            serde_json::Value::Null => Value::Null,
+            serde_json::Value::Bool(b) => Value::Bool(b),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Value::Int(i)
+                } else {
+                    Value::Number(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            serde_json::Value::String(s) => Value::String(s),
+            serde_json::Value::Array(arr) => Value::Array(std::sync::Arc::new(
+                std::sync::Mutex::new(arr.into_iter().map(json_to_value).collect()),
+            )),
+            serde_json::Value::Object(obj) => {
+                let mut map: std::collections::HashMap<String, Value> =
+                    std::collections::HashMap::with_capacity(obj.len());
+                for (k, val) in obj {
+                    map.insert(k, json_to_value(val));
+                }
+                Value::NativeObject(
+                    "HashMap".to_string(),
+                    std::sync::Arc::new(std::sync::Mutex::new(map)),
+                )
+            }
+        }
+    }
+
     vm.register_native_function(
         "json_parse",
         Box::new(|args: &[Value]| {
@@ -226,17 +255,131 @@ pub fn register_with_capabilities(vm: &mut VM, caps: RuntimeCapabilities) {
             if let Value::String(s) = &args[0] {
                 let parsed: Result<serde_json::Value, _> = serde_json::from_str(s);
                 match parsed {
-                    Ok(val) => Value::Enum(
-                        0,
-                        vec![Value::NativeObject(
-                            "Unknown".to_string(),
-                            std::sync::Arc::new(std::sync::Mutex::new(val)),
-                        )],
-                    ),
+                    Ok(val) => Value::Enum(0, vec![json_to_value(val)]),
                     Err(e) => Value::Enum(1, vec![Value::String(e.to_string())]),
                 }
             } else {
                 Value::Error("json_parse expects a string".to_string())
+            }
+        }),
+    );
+
+    // Weak cycle-breaking references & ARC diagnostics (VM parity with AOT)
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let weak_next = std::sync::Arc::new(AtomicI64::new(1));
+    let weak_store: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<i64, Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let weak_next_new = weak_next.clone();
+    let weak_store_new = weak_store.clone();
+    vm.register_native_function(
+        "weak_new",
+        Box::new(move |args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("weak_new expects 1 argument".to_string());
+            }
+            let id = weak_next_new.fetch_add(1, Ordering::Relaxed);
+            weak_store_new.lock().unwrap().insert(id, args[0].clone());
+            Value::Int(id)
+        }),
+    );
+    let weak_store_up = weak_store.clone();
+    vm.register_native_function(
+        "weak_upgrade",
+        Box::new(move |args: &[Value]| {
+            if args.len() != 1 {
+                return Value::Error("weak_upgrade expects 1 argument (weak_id)".to_string());
+            }
+            if let Value::Int(id) = args[0] {
+                match weak_store_up.lock().unwrap().get(&id).cloned() {
+                    Some(v) => Value::Enum(0, vec![v]),
+                    None => Value::Enum(1, vec![]),
+                }
+            } else {
+                Value::Enum(1, vec![])
+            }
+        }),
+    );
+    vm.register_native_function(
+        "weak_drop",
+        Box::new(move |args: &[Value]| {
+            if let Some(Value::Int(id)) = args.first() {
+                weak_store.lock().unwrap().remove(id);
+            }
+            Value::Int(0)
+        }),
+    );
+    vm.register_native_function(
+        "arc_refcount",
+        Box::new(|args: &[Value]| match args.first() {
+            Some(Value::Array(a)) => Value::Int(std::sync::Arc::strong_count(a) as i64),
+            Some(Value::NativeObject(_, o)) => Value::Int(std::sync::Arc::strong_count(o) as i64),
+            Some(Value::Struct(_, s)) => Value::Int(std::sync::Arc::strong_count(s) as i64),
+            _ => Value::Int(1),
+        }),
+    );
+
+    // Pure-Rust HTTP/1.1 server, WebSocket RFC 6455 handshake, and Redis RESP2 client (v0.4.0)
+    vm.register_native_function(
+        "http_serve_once",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'http_serve_once' requires --allow-net".to_string());
+            }
+            if args.len() != 3 {
+                return Value::Error("http_serve_once expects 3 arguments (addr, status, body)".to_string());
+            }
+            if let (Value::String(addr), Value::Int(status), Value::String(body)) = (&args[0], &args[1], &args[2]) {
+                match meridian_runtime::net_v040::http_serve_once_impl(addr, *status, body) {
+                    Ok(req_line) => Value::Enum(0, vec![Value::String(req_line)]),
+                    Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                }
+            } else {
+                Value::Error("http_serve_once expects (String, Int, String)".to_string())
+            }
+        }),
+    );
+    vm.register_native_function(
+        "ws_handshake",
+        Box::new(|args: &[Value]| {
+            if let Some(Value::String(k)) = args.first() {
+                Value::String(meridian_runtime::net_v040::ws_handshake_impl(k))
+            } else {
+                Value::Error("ws_handshake expects 1 String argument".to_string())
+            }
+        }),
+    );
+    vm.register_native_function(
+        "redis_connect",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'redis_connect' requires --allow-net".to_string());
+            }
+            if let Some(Value::String(addr)) = args.first() {
+                match meridian_runtime::net_v040::redis_connect_impl(addr) {
+                    Ok(h) => Value::Enum(0, vec![Value::Int(h)]),
+                    Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                }
+            } else {
+                Value::Error("redis_connect expects 1 String argument".to_string())
+            }
+        }),
+    );
+    vm.register_native_function(
+        "redis_cmd",
+        Box::new(move |args: &[Value]| {
+            if !caps.allow_net {
+                return Value::Error("PermissionDenied: 'redis_cmd' requires --allow-net".to_string());
+            }
+            if args.len() != 2 {
+                return Value::Error("redis_cmd expects 2 arguments (conn, cmd)".to_string());
+            }
+            if let (Value::Int(conn), Value::String(cmd)) = (&args[0], &args[1]) {
+                match meridian_runtime::net_v040::redis_cmd_impl(*conn, cmd) {
+                    Ok(reply) => Value::Enum(0, vec![Value::String(reply)]),
+                    Err(e) => Value::Enum(1, vec![Value::String(e)]),
+                }
+            } else {
+                Value::Error("redis_cmd expects (Int, String)".to_string())
             }
         }),
     );

@@ -250,6 +250,14 @@ impl AOTCompiler {
             ("tcp_accept", "meridian_tcp_accept", 1),
             ("tcp_read", "meridian_tcp_read", 1),
             ("tcp_write", "meridian_tcp_write", 2),
+            ("weak_new", "meridian_weak_new", 1),
+            ("weak_upgrade", "meridian_weak_upgrade", 1),
+            ("weak_drop", "meridian_weak_drop", 1),
+            ("arc_refcount", "meridian_arc_refcount", 1),
+            ("http_serve_once", "meridian_http_serve_once", 3),
+            ("ws_handshake", "meridian_ws_handshake", 1),
+            ("redis_connect", "meridian_redis_connect", 1),
+            ("redis_cmd", "meridian_redis_cmd", 2),
         ];
         for &(mer_name, c_name, argc) in extra_ffi_builtins {
             if !self.functions.contains_key(mer_name) {
@@ -308,6 +316,156 @@ impl AOTCompiler {
             }
         }
         let mut borrow_slots: HashMap<usize, cranelift_codegen::ir::StackSlot> = HashMap::new();
+        // Sound linear-ownership analysis for non-escaping fresh string allocations.
+        // Only registers proven to hold exclusively null or fresh meridian_alloc pointers
+        // (never .rodata literals, never scalars, never escaping values) are auto-released.
+        let fresh_alloc_fns: &[&str] = &[
+            "string_concat",
+            "string_trim",
+            "string_replace",
+            "string_substring",
+            "int_to_string",
+            "number_to_string",
+            "bool_to_string",
+            "string_to_string",
+            "sha256",
+            "hmac_sha256",
+            "uuid_v4",
+            "json_stringify",
+            "regex_replace",
+        ];
+        let mut disqualified: std::collections::HashSet<usize> = (0..arg_count).collect();
+        let mut candidate_owners: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut move_edges: Vec<(usize, usize)> = Vec::new();
+        for inst in &chunk.instructions {
+            match inst {
+                Opcode::Call(dest, name, arg_start, argc) => {
+                    for a in 0..*argc {
+                        disqualified.insert(arg_start + a);
+                    }
+                    if fresh_alloc_fns.contains(&name.as_str()) {
+                        candidate_owners.insert(*dest);
+                    } else {
+                        disqualified.insert(*dest);
+                    }
+                }
+                Opcode::Move(dst, src) => {
+                    move_edges.push((*dst, *src));
+                }
+                Opcode::LoadConst(d, _)
+                | Opcode::Add(d, _, _, _)
+                | Opcode::Sub(d, _, _, _)
+                | Opcode::Mul(d, _, _, _)
+                | Opcode::Div(d, _, _, _)
+                | Opcode::Mod(d, _, _, _)
+                | Opcode::Eq(d, _, _, _)
+                | Opcode::Ne(d, _, _, _)
+                | Opcode::Lt(d, _, _, _)
+                | Opcode::Le(d, _, _, _)
+                | Opcode::Gt(d, _, _, _)
+                | Opcode::Ge(d, _, _, _)
+                | Opcode::Neg(d, _, _)
+                | Opcode::Not(d, _)
+                | Opcode::CastInt(d, _, _)
+                | Opcode::CastNumber(d, _)
+                | Opcode::CheckEnum(d, _, _) => {
+                    disqualified.insert(*d);
+                }
+                Opcode::Print(_, _) | Opcode::Jump(_) | Opcode::JumpIfFalse(_, _) => {}
+                Opcode::Return(r) => {
+                    disqualified.insert(*r);
+                }
+                Opcode::Borrow(d, s) | Opcode::Dereference(d, s) | Opcode::DerefAssign(d, s) => {
+                    disqualified.insert(*d);
+                    disqualified.insert(*s);
+                }
+                Opcode::FieldAccess(d, o, _) | Opcode::FieldAssign(d, _, o) => {
+                    disqualified.insert(*d);
+                    disqualified.insert(*o);
+                }
+                Opcode::ArrayIndex(d, a, ix) | Opcode::ArrayAssign(d, a, ix) => {
+                    disqualified.insert(*d);
+                    disqualified.insert(*a);
+                    disqualified.insert(*ix);
+                }
+                Opcode::MakeArray(d, s, c)
+                | Opcode::MakeStruct(d, c, s)
+                | Opcode::MakeEnum(d, _, s, c)
+                | Opcode::MakeClosure(d, _, s, c) => {
+                    disqualified.insert(*d);
+                    for a in 0..*c {
+                        disqualified.insert(s + a);
+                    }
+                }
+                Opcode::ExtractEnum(d, o, c) => {
+                    disqualified.insert(*o);
+                    for a in 0..*c {
+                        disqualified.insert(d + a);
+                    }
+                }
+                Opcode::CallClosure(d, c_reg, s, c) => {
+                    disqualified.insert(*d);
+                    disqualified.insert(*c_reg);
+                    for a in 0..*c {
+                        disqualified.insert(s + a);
+                    }
+                }
+                Opcode::LoadCapture(d, e, _) => {
+                    disqualified.insert(*d);
+                    disqualified.insert(*e);
+                }
+                Opcode::TryUnwrap(d, s) | Opcode::Await(d, s) | Opcode::Spawn(d, s) => {
+                    disqualified.insert(*d);
+                    disqualified.insert(*s);
+                }
+                Opcode::AsyncCall(d, _, s, c) => {
+                    disqualified.insert(*d);
+                    for a in 0..*c {
+                        disqualified.insert(s + a);
+                    }
+                }
+            }
+        }
+        // Fixed-point propagate: a Move(dst, src) preserves ownership only if both sides stay non-disqualified.
+        let mut owned_regs: std::collections::HashSet<usize> = candidate_owners
+            .into_iter()
+            .filter(|r| !disqualified.contains(r))
+            .collect();
+        loop {
+            let mut changed = false;
+            for &(dst, src) in &move_edges {
+                if owned_regs.contains(&dst) && !owned_regs.contains(&src) {
+                    // dst can receive a non-owned value (e.g. .rodata literal or scalar), so disqualify dst
+                    owned_regs.remove(&dst);
+                    disqualified.insert(dst);
+                    changed = true;
+                } else if owned_regs.contains(&src) && disqualified.contains(&dst) {
+                    // ownership escapes into a non-owned register, so disqualify src too
+                    owned_regs.remove(&src);
+                    disqualified.insert(src);
+                    changed = true;
+                } else if owned_regs.contains(&src) && !disqualified.contains(&dst) && !owned_regs.contains(&dst) {
+                    owned_regs.insert(dst);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Ensure a final pass disqualifies any dst that receives from a non-owned src
+        loop {
+            let mut changed = false;
+            for &(dst, src) in &move_edges {
+                if owned_regs.contains(&dst) && !owned_regs.contains(&src) {
+                    owned_regs.remove(&dst);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let zero = builder.ins().f64const(0.0);
         let zero_i64 = builder.ins().bitcast(types::I64, MemFlags::new(), zero);
         for r in 0..num_slots {
@@ -386,7 +544,16 @@ impl AOTCompiler {
                 }
                 Opcode::Move(dest, src) => {
                     let val_i64 = load_reg(&mut builder, &borrow_slots, *src);
-                    store_reg(&mut builder, &borrow_slots, *dest, val_i64);
+                    if owned_regs.contains(dest) && owned_regs.contains(src) && dest != src {
+                        let old_i64 = load_reg(&mut builder, &borrow_slots, *dest);
+                        let local_rel = self.module.declare_func_in_func(self.release_func_id, builder.func);
+                        builder.ins().call(local_rel, &[old_i64]);
+                        store_reg(&mut builder, &borrow_slots, *dest, val_i64);
+                        let z = builder.ins().iconst(types::I64, 0);
+                        store_reg(&mut builder, &borrow_slots, *src, z);
+                    } else {
+                        store_reg(&mut builder, &borrow_slots, *dest, val_i64);
+                    }
                 }
                 Opcode::MakeClosure(dest, fn_name, cap_start, cap_count) => {
                     let local_malloc = self.module.declare_func_in_func(self.malloc_func_id, builder.func);
@@ -543,6 +710,11 @@ impl AOTCompiler {
                             let arg_i64 = load_reg(&mut builder, &borrow_slots, *arg_start + a);
                             call_args.push(arg_i64);
                         }
+                        if owned_regs.contains(dest) {
+                            let old_i64 = load_reg(&mut builder, &borrow_slots, *dest);
+                            let local_rel = self.module.declare_func_in_func(self.release_func_id, builder.func);
+                            builder.ins().call(local_rel, &[old_i64]);
+                        }
                         let local_func = self.module.declare_func_in_func(*func_id, builder.func);
                         let call = builder.ins().call(local_func, &call_args);
                         let res = builder.inst_results(call)[0];
@@ -552,6 +724,21 @@ impl AOTCompiler {
                     }
                 }
                 Opcode::Return(reg) => {
+                    let local_rel = if !owned_regs.is_empty() {
+                        Some(self.module.declare_func_in_func(self.release_func_id, builder.func))
+                    } else {
+                        None
+                    };
+                    if let Some(rel_fn) = local_rel {
+                        let mut sorted_owners: Vec<usize> = owned_regs.iter().copied().collect();
+                        sorted_owners.sort();
+                        for r in sorted_owners {
+                            if !has_return || r != *reg {
+                                let v = load_reg(&mut builder, &borrow_slots, r);
+                                builder.ins().call(rel_fn, &[v]);
+                            }
+                        }
+                    }
                     if has_return {
                         let val_i64 = load_reg(&mut builder, &borrow_slots, *reg);
                         builder.ins().return_(&[val_i64]);
@@ -896,6 +1083,15 @@ impl AOTCompiler {
         
         builder.switch_to_block(end_block);
         if !has_return {
+            if !owned_regs.is_empty() {
+                let rel_fn = self.module.declare_func_in_func(self.release_func_id, builder.func);
+                let mut sorted_owners: Vec<usize> = owned_regs.iter().copied().collect();
+                sorted_owners.sort();
+                for r in sorted_owners {
+                    let v = load_reg(&mut builder, &borrow_slots, r);
+                    builder.ins().call(rel_fn, &[v]);
+                }
+            }
             let zero = builder.ins().iconst(types::I32, 0);
             builder.ins().return_(&[zero]);
         }

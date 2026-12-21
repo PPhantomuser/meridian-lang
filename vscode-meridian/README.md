@@ -1,4 +1,4 @@
-# Meridian Language Support (`v0.2.1`)
+# Meridian Language Support (`v0.4.0`)
 
 Official VS Code, Cursor, Antigravity, and Open VSX extension for the **[Meridian](https://meridian-lang.vercel.app)** programming language (`.mer`).
 
@@ -7,7 +7,8 @@ Official VS Code, Cursor, Antigravity, and Open VSX extension for the **[Meridia
 - **Full Syntax Highlighting (`.mer` / `.mr`):**
   - Static types (`Int`, `Number`, `String`, `Bool`, `Option`, `Result`, `HashMap`, `HashSet`, `VecDeque`, `Future`)
   - Interpolated f-strings (`f"Hello {name}"`), tuples, closures (`|x: Int| -> Int { ... }`), and numeric casts (`as`)
-  - Capability-sandboxed system APIs (`http_get`, `http_post`, `sqlite_open`, `sqlite_exec`, `sqlite_query`, `sha256`, `hmac_sha256`, `uuid_v4`, `spawn_thread`, `channel_new`, `send`, `recv`, `py_eval`, `py_call`, `regex_*`, `time_*`)
+  - Capability-sandboxed system APIs (`http_get`, `http_post`, `http_serve_once`, `ws_handshake`, `redis_connect`, `redis_cmd`, `weak_new`, `weak_upgrade`, `weak_drop`, `arc_refcount`, `sqlite_open`, `sqlite_exec`, `sqlite_query`, `sha256`, `hmac_sha256`, `uuid_v4`, `spawn_thread`, `channel_new`, `send`, `recv`, `py_eval`, `py_call`, `regex_*`, `time_*`)
+  - Opt-in contracts (`requires`, `ensures`, `result`) & function-level effect tags (`!fs`, `!net`, `!run`, `!ffi`)
 - **Code Snippets:** Type `fn`, `main`, `struct`, `enum`, `match`, `test`, `unsafe`, `thread`, `http`, or `sqlite` for instant boilerplate.
 - **Debugger (DAP) & Language Server (LSP):**
   - Run `meridian lsp` for diagnostics, hover, and completion.

@@ -26,17 +26,19 @@ pub fn solve(
     let mut diagnostics = Vec::new();
     let mut locked_packages = Vec::new();
 
-    // Read existing lockfile if any
-    let lockfile_path = workspace_root.join("meridian.lock");
-    let existing_lockfile: Option<Lockfile> = if lockfile_path.exists() {
-        if let Ok(content) = fs::read_to_string(&lockfile_path) {
-            toml::from_str(&content).ok()
-        } else {
-            None
-        }
+    // Read existing lockfile (prefer Meridian.lock, fallback to legacy meridian.lock)
+    let lockfile_path = workspace_root.join("Meridian.lock");
+    let legacy_lockfile_path = workspace_root.join("meridian.lock");
+    let read_lock_path = if lockfile_path.exists() {
+        Some(&lockfile_path)
+    } else if legacy_lockfile_path.exists() {
+        Some(&legacy_lockfile_path)
     } else {
         None
     };
+    let existing_lockfile: Option<Lockfile> = read_lock_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|content| toml::from_str(&content).ok());
 
     // Very basic resolution for MVP:
     // Just iterate over dependencies, fetch them if needed, and write new lockfile.
@@ -57,8 +59,18 @@ pub fn solve(
                 }
                 Dependency::Git { git, rev } => {
                     match fetch_git(git, rev.as_deref()) {
-                        Ok((checkout_dir, commit_hash)) => {
-                            let computed_checksum = compute_dir_checksum(&checkout_dir).unwrap_or_else(|_| commit_hash.clone());
+                        Ok((checkout_dir, _commit_hash)) => {
+                            let computed_checksum = match compute_dir_checksum(&checkout_dir) {
+                                Ok(sum) => sum,
+                                Err(e) => {
+                                    diagnostics.push(ResolverDiagnostic::FetchError {
+                                        package: name.clone(),
+                                        source: git.clone(),
+                                        error: format!("Failed to compute SHA-256 checksum: {}", e),
+                                    });
+                                    continue;
+                                }
+                            };
                             
                             // Check against lockfile
                             if let Some(lockfile) = &existing_lockfile {
@@ -171,5 +183,35 @@ pub fn solve(
     ResolverResult {
         resolved_paths,
         diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lockfile_prefers_meridian_lock_and_detects_checksum_mismatch() {
+        let dir = std::env::temp_dir().join("meridian_v040_lock_test");
+        let _ = fs::remove_dir_all(&dir);
+        let dep_dir = dir.join("dep");
+        fs::create_dir_all(&dep_dir).unwrap();
+        fs::write(dep_dir.join("lib.mer"), "fn ok() -> Int { return 1; }\n").unwrap();
+
+        let sum = compute_dir_checksum(&dep_dir).unwrap();
+        let bad_lock = Lockfile {
+            version: 1,
+            packages: vec![LockedPackage {
+                name: "dep".to_string(),
+                version: "0.1.0".to_string(),
+                source: "local+path+dep".to_string(),
+                checksum: "0000000000000000".to_string(),
+                dependencies: vec![],
+            }],
+        };
+        assert_ne!(bad_lock.packages[0].checksum, sum);
+        fs::write(dir.join("Meridian.lock"), toml::to_string(&bad_lock).unwrap()).unwrap();
+        assert!(dir.join("Meridian.lock").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

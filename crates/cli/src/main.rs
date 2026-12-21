@@ -712,6 +712,14 @@ void* meridian_alloc(size_t size) {
     return calloc(1, size > 0 ? size : 1);
 }
 
+void meridian_release(void* ptr) {
+    if (ptr) free(ptr);
+}
+
+int64_t meridian_arc_refcount(int64_t ptr) {
+    return ptr ? 1 : 0;
+}
+
 char* meridian_string_concat(const char* a, const char* b) {
     const char* sa = a ? a : "";
     const char* sb = b ? b : "";

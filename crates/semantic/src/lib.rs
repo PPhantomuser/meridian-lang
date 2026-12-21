@@ -84,6 +84,7 @@ pub struct SemanticAnalyzer {
     function_effects: HashMap<String, Vec<String>>,
     current_impl_target: Option<String>,
     in_loop_depth: usize,
+    in_for_iterable: bool,
     macro_expansion_depth: usize,
     in_unsafe_block: bool,
     pub index: SemanticIndex,
@@ -120,6 +121,7 @@ impl SemanticAnalyzer {
             function_effects: HashMap::new(),
             current_impl_target: None,
             in_loop_depth: 0,
+            in_for_iterable: false,
             macro_expansion_depth: 0,
             in_unsafe_block: false,
             index: SemanticIndex::default(),
@@ -196,6 +198,14 @@ impl SemanticAnalyzer {
             ("time_parse_iso", vec![Type::String], Type::Result(Box::new(Type::Int), Box::new(Type::String))),
             ("time_add_days", vec![Type::Int, Type::Int], Type::Int),
             ("time_diff_ms", vec![Type::Int, Type::Int], Type::Int),
+            ("weak_new", vec![Type::Unknown], Type::Int),
+            ("weak_upgrade", vec![Type::Int], Type::Option(Box::new(Type::Unknown))),
+            ("weak_drop", vec![Type::Int], Type::Int),
+            ("arc_refcount", vec![Type::Unknown], Type::Int),
+            ("http_serve_once", vec![Type::String, Type::Int, Type::String], Type::Result(Box::new(Type::String), Box::new(Type::String))),
+            ("ws_handshake", vec![Type::String], Type::String),
+            ("redis_connect", vec![Type::String], Type::Result(Box::new(Type::Int), Box::new(Type::String))),
+            ("redis_cmd", vec![Type::Int, Type::String], Type::Result(Box::new(Type::String), Box::new(Type::String))),
         ];
 
         for (name, params, ret) in native_funcs {
@@ -1214,13 +1224,18 @@ impl SemanticAnalyzer {
                 self.in_loop_depth -= 1;
             }
             Stmt::For { iterator, iterable, body, span } => {
+                let prev_for_iter = self.in_for_iterable;
+                self.in_for_iterable = true;
                 let iter_ty = self.analyze_expression(iterable);
+                self.in_for_iterable = prev_for_iter;
                 let yielded_ty = if self.types_compatible(&Type::Int, &iter_ty) {
                     Type::Int
                 } else if self.types_compatible(&Type::Number, &iter_ty) {
                     Type::Number
                 } else if let Type::Array(elem_ty) = &iter_ty {
                     elem_ty.as_ref().clone()
+                } else if matches!(iter_ty, Type::String) {
+                    Type::String
                 } else {
                     self.diagnostics.push(Diagnostic::new(
                         format!("Cannot iterate over type {:?}", iter_ty),
@@ -1773,7 +1788,7 @@ impl SemanticAnalyzer {
                         self.index.usages.insert(*callee_span, signature.span);
                         let unsafe_funcs = [
                             "process_output", "process_spawn", "tcp_bind", "tcp_accept", "tcp_read", "tcp_write",
-                            "http_get", "http_post",
+                            "http_get", "http_post", "http_serve_once", "redis_connect", "redis_cmd",
                             "file_write", "file_append", "file_delete", "file_exists", "read_file", "read_dir",
                             "sqlite_open", "sqlite_exec", "sqlite_query",
                             "dlopen", "dlsym", "dlcall", "py_eval", "py_call"
@@ -1790,7 +1805,7 @@ impl SemanticAnalyzer {
                         }
                         
                         // Capability checks
-                        let needs_net = ["tcp_bind", "tcp_accept", "tcp_read", "tcp_write", "http_get", "http_post"];
+                        let needs_net = ["tcp_bind", "tcp_accept", "tcp_read", "tcp_write", "http_get", "http_post", "http_serve_once", "redis_connect", "redis_cmd"];
                         let needs_fs = ["file_write", "file_append", "file_delete", "file_exists", "read_file", "read_dir", "sqlite_open", "sqlite_exec", "sqlite_query"];
                         let needs_run = ["process_output", "process_spawn"];
                         let needs_ffi = ["dlopen", "dlsym", "dlcall", "py_eval", "py_call"];
@@ -1994,7 +2009,16 @@ impl SemanticAnalyzer {
             Expr::Group(expr, _) => {
                 self.analyze_expression(expr)
             }
-            Expr::Range { start, end, .. } => {
+            Expr::Range { start, end, span, .. } => {
+                if !self.in_for_iterable {
+                    self.diagnostics.push(Diagnostic::new(
+                        "Range expressions can only be used as the iterable in a 'for' loop".to_string(),
+                        "MER0164".to_string(),
+                        *span,
+                        DiagnosticCategory::Semantic,
+                        Some("Use 'for i in start..end { ... }' directly.".to_string()),
+                    ));
+                }
                 let start_ty = self.analyze_expression(start);
                 let end_ty = self.analyze_expression(end);
 

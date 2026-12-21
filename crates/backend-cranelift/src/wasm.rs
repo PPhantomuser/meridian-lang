@@ -78,6 +78,9 @@ fn max_register_in_chunk(chunk: &Chunk, min_regs: usize) -> usize {
             Opcode::CheckEnum(d, o, _) => (*d).max(*o) + 1,
             Opcode::ExtractEnum(d, o, count) => (d + count).max(*o + 1),
             Opcode::DerefAssign(p, v) => (*p).max(*v) + 1,
+            Opcode::MakeClosure(d, _, s, count) => (*d).max(s + count) + 1,
+            Opcode::CallClosure(d, c, s, count) => (*d).max(*c).max(s + count) + 1,
+            Opcode::LoadCapture(d, e, _) => (*d).max(*e) + 1,
             _ => 0,
         };
         if m > max_r {
@@ -152,13 +155,16 @@ impl WasmCompiler {
             func_indices.insert(name.clone(), num_imports + i as u32);
         }
         let main_func_idx = num_imports + user_funcs.len() as u32;
+        let str_concat_func_idx = main_func_idx + 1;
+        func_indices.insert("string_concat".to_string(), str_concat_func_idx);
 
         // Type section:
         // 0: (i64) -> ()
         // 1: (f64) -> ()
         // 2: (i32) -> ()
         // 3: () -> i64 (meridian_main)
-        // 4..: per-user-function (i64 * argc) -> i64
+        // 4..11: (i64 * (1 + arity)) -> i64 for CallClosure indirect calls (arity 0..=7)
+        // 12..: per-user-function (i64 * argc) -> i64
         let mut type_sec = Vec::new();
         let mut type_entries: Vec<(Vec<u8>, Vec<u8>)> = vec![
             (vec![TYPE_I64], vec![]),
@@ -166,6 +172,11 @@ impl WasmCompiler {
             (vec![TYPE_I32], vec![]),
             (vec![], vec![TYPE_I64]),
         ];
+        for n_params in 1..=8usize {
+            type_entries.push((vec![TYPE_I64; n_params], vec![TYPE_I64]));
+        }
+        // string_concat helper has signature (i64, i64) -> i64 = type index 5 (4 + 1)
+        let str_concat_type_idx = 5u32;
         let mut user_type_indices = Vec::with_capacity(user_funcs.len());
         for (_, _, argc) in &user_funcs {
             let idx = type_entries.len() as u32;
@@ -198,11 +209,36 @@ impl WasmCompiler {
 
         // Function section
         let mut func_sec = Vec::new();
-        write_uleb128(&mut func_sec, (user_funcs.len() + 1) as u64);
+        write_uleb128(&mut func_sec, (user_funcs.len() + 2) as u64);
         for &t_idx in &user_type_indices {
             write_uleb128(&mut func_sec, t_idx as u64);
         }
         write_uleb128(&mut func_sec, 3); // meridian_main: () -> i64
+        write_uleb128(&mut func_sec, str_concat_type_idx as u64); // __meridian_str_concat: (i64, i64) -> i64
+
+        // Table section (funcref table for MakeClosure / CallClosure)
+        let table_len = user_funcs.len().max(1) as u64;
+        let mut table_sec = Vec::new();
+        write_uleb128(&mut table_sec, 1);
+        table_sec.push(0x70); // funcref
+        table_sec.push(0x00); // min only
+        write_uleb128(&mut table_sec, table_len);
+
+        // Element section populating table slots 0..user_funcs.len()
+        let mut elem_sec = Vec::new();
+        if !user_funcs.is_empty() {
+            write_uleb128(&mut elem_sec, 1);
+            elem_sec.push(0x00); // active segment, table 0
+            elem_sec.push(0x41); // i32.const 0
+            write_sleb128(&mut elem_sec, 0);
+            elem_sec.push(0x0B); // end
+            write_uleb128(&mut elem_sec, user_funcs.len() as u64);
+            for i in 0..user_funcs.len() {
+                write_uleb128(&mut elem_sec, (num_imports + i as u32) as u64);
+            }
+        } else {
+            write_uleb128(&mut elem_sec, 0);
+        }
 
         // Memory section (4 pages min = 256 KB for bump-allocated arrays/structs/enums)
         let mut mem_sec = Vec::new();
@@ -238,7 +274,7 @@ impl WasmCompiler {
 
         // Code section
         let mut code_sec = Vec::new();
-        write_uleb128(&mut code_sec, (user_funcs.len() + 1) as u64);
+        write_uleb128(&mut code_sec, (user_funcs.len() + 2) as u64);
         for (_, chunk, argc) in &user_funcs {
             let body = self.compile_chunk(chunk, *argc, &func_indices)?;
             write_uleb128(&mut code_sec, body.len() as u64);
@@ -247,6 +283,9 @@ impl WasmCompiler {
         let main_body = self.compile_chunk(&program_ir.main_chunk, 0, &func_indices)?;
         write_uleb128(&mut code_sec, main_body.len() as u64);
         code_sec.extend_from_slice(&main_body);
+        let str_concat_body = build_wasm_string_concat_helper();
+        write_uleb128(&mut code_sec, str_concat_body.len() as u64);
+        code_sec.extend_from_slice(&str_concat_body);
 
         // Data section
         let mut data_sec = Vec::new();
@@ -262,9 +301,13 @@ impl WasmCompiler {
         write_section(&mut out, 1, &type_sec);
         write_section(&mut out, 2, &import_sec);
         write_section(&mut out, 3, &func_sec);
+        write_section(&mut out, 4, &table_sec);
         write_section(&mut out, 5, &mem_sec);
         write_section(&mut out, 6, &global_sec);
         write_section(&mut out, 7, &export_sec);
+        if !user_funcs.is_empty() {
+            write_section(&mut out, 9, &elem_sec);
+        }
         write_section(&mut out, 10, &code_sec);
         write_section(&mut out, 11, &data_sec);
         Ok(out)
@@ -836,10 +879,139 @@ impl WasmCompiler {
                     write_uleb128(body, (dest + i) as u64);
                 }
             }
+            Opcode::MakeClosure(dest, fn_name, cap_start, cap_count) => {
+                let f_idx = *func_indices
+                    .get(fn_name)
+                    .ok_or_else(|| format!("Closure target '{}' not found in wasm32", fn_name))?;
+                let table_slot = (f_idx - 4) as i64; // num_imports == 4
+                let bytes = ((1 + *cap_count) * 8) as i64;
+                body.push(0x23); // global.get 0
+                write_uleb128(body, 0);
+                body.push(0xAD); // i64.extend_i32_u
+                body.push(0x21); // local.set dest
+                write_uleb128(body, *dest as u64);
+                body.push(0x23);
+                write_uleb128(body, 0);
+                body.push(0x41);
+                write_sleb128(body, bytes);
+                body.push(0x6A);
+                body.push(0x24);
+                write_uleb128(body, 0);
+                // Store table slot at offset 0
+                body.push(0x20);
+                write_uleb128(body, *dest as u64);
+                body.push(0xA7);
+                body.push(0x42);
+                write_sleb128(body, table_slot);
+                body.push(0x37);
+                body.push(0x03);
+                write_uleb128(body, 0);
+                for i in 0..*cap_count {
+                    body.push(0x20);
+                    write_uleb128(body, *dest as u64);
+                    body.push(0xA7);
+                    body.push(0x20);
+                    write_uleb128(body, (cap_start + i) as u64);
+                    body.push(0x37);
+                    body.push(0x03);
+                    write_uleb128(body, ((i + 1) * 8) as u64);
+                }
+            }
+            Opcode::LoadCapture(dest, env_reg, cap_idx) => {
+                body.push(0x20);
+                write_uleb128(body, *env_reg as u64);
+                body.push(0xA7);
+                body.push(0x29);
+                body.push(0x03);
+                write_uleb128(body, ((*cap_idx + 1) * 8) as u64);
+                body.push(0x21);
+                write_uleb128(body, *dest as u64);
+            }
+            Opcode::CallClosure(dest, closure_reg, arg_start, arg_count) => {
+                let total_params = 1 + *arg_count;
+                if total_params > 8 {
+                    return Err("wasm32 CallClosure supports up to 7 arguments".to_string());
+                }
+                let type_idx = 4 + (total_params - 1) as u64;
+                // Push env_ptr as first argument
+                body.push(0x20);
+                write_uleb128(body, *closure_reg as u64);
+                for j in 0..*arg_count {
+                    body.push(0x20);
+                    write_uleb128(body, (arg_start + j) as u64);
+                }
+                // Push table slot index (i32)
+                body.push(0x20);
+                write_uleb128(body, *closure_reg as u64);
+                body.push(0xA7);
+                body.push(0x29);
+                body.push(0x03);
+                write_uleb128(body, 0);
+                body.push(0xA7); // i32.wrap_i64
+                body.push(0x11); // call_indirect
+                write_uleb128(body, type_idx);
+                write_uleb128(body, 0); // table 0
+                body.push(0x21);
+                write_uleb128(body, *dest as u64);
+            }
             _ => {
                 return Err(format!("Opcode {:?} is not yet supported on wasm32 target", op));
             }
         }
         Ok(())
     }
+}
+
+/// Builds a self-contained WASM function `(a: i64, b: i64) -> i64` that concatenates two
+/// NUL-terminated strings in linear memory using bump allocator global 0 (`__heap_ptr`).
+fn build_wasm_string_concat_helper() -> Vec<u8> {
+    // Params: local 0 = a (i64), local 1 = b (i64)
+    // Extra locals (all i32):
+    //   2 = pa, 3 = pb, 4 = len_a, 5 = len_b, 6 = out, 7 = i
+    let mut b = Vec::new();
+    b.push(1); // 1 local decl group
+    write_uleb128(&mut b, 6);
+    b.push(TYPE_I32);
+
+    // pa = i32.wrap_i64(a); pb = i32.wrap_i64(b)
+    b.extend_from_slice(&[0x20, 0x00, 0xA7, 0x21, 0x02]);
+    b.extend_from_slice(&[0x20, 0x01, 0xA7, 0x21, 0x03]);
+
+    // len_a loop: while mem[pa + len_a] != 0 { len_a++ }
+    b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block, loop
+    b.extend_from_slice(&[0x20, 0x02, 0x20, 0x04, 0x6A, 0x2D, 0x00, 0x00, 0x45, 0x0D, 0x01]); // if i32.load8_u == 0 br 1
+    b.extend_from_slice(&[0x20, 0x04, 0x41, 0x01, 0x6A, 0x21, 0x04, 0x0C, 0x00]); // len_a++; br 0
+    b.extend_from_slice(&[0x0B, 0x0B]); // end loop, end block
+
+    // len_b loop: while mem[pb + len_b] != 0 { len_b++ }
+    b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x03, 0x20, 0x05, 0x6A, 0x2D, 0x00, 0x00, 0x45, 0x0D, 0x01]);
+    b.extend_from_slice(&[0x20, 0x05, 0x41, 0x01, 0x6A, 0x21, 0x05, 0x0C, 0x00]);
+    b.extend_from_slice(&[0x0B, 0x0B]);
+
+    // out = __heap_ptr; __heap_ptr += (len_a + len_b + 8) & !7
+    b.extend_from_slice(&[0x23, 0x00, 0x21, 0x06]); // out = global.get 0
+    b.extend_from_slice(&[0x23, 0x00, 0x20, 0x04, 0x20, 0x05, 0x6A, 0x41, 0x08, 0x6A, 0x41, 0x78, 0x71, 0x6A, 0x24, 0x00]);
+
+    // Copy a[0..len_a] to out[0..len_a]
+    b.extend_from_slice(&[0x41, 0x00, 0x21, 0x07]); // i = 0
+    b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x07, 0x20, 0x04, 0x4F, 0x0D, 0x01]); // if i >= len_a br 1 (i32.ge_u)
+    b.extend_from_slice(&[0x20, 0x06, 0x20, 0x07, 0x6A, 0x20, 0x02, 0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]); // mem[out+i]=mem[pa+i]
+    b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00]);
+    b.extend_from_slice(&[0x0B, 0x0B]);
+
+    // Copy b[0..len_b] to out[len_a..len_a+len_b]
+    b.extend_from_slice(&[0x41, 0x00, 0x21, 0x07]); // i = 0
+    b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x07, 0x20, 0x05, 0x4F, 0x0D, 0x01]); // if i >= len_b br 1
+    b.extend_from_slice(&[0x20, 0x06, 0x20, 0x04, 0x6A, 0x20, 0x07, 0x6A, 0x20, 0x03, 0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]);
+    b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00]);
+    b.extend_from_slice(&[0x0B, 0x0B]);
+
+    // NUL-terminate at out + len_a + len_b
+    b.extend_from_slice(&[0x20, 0x06, 0x20, 0x04, 0x6A, 0x20, 0x05, 0x6A, 0x41, 0x00, 0x3A, 0x00, 0x00]);
+    // Return i64.extend_i32_u(out)
+    b.extend_from_slice(&[0x20, 0x06, 0xAD, 0x0B]);
+    b
 }

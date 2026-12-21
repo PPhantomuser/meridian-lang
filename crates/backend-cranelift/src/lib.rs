@@ -208,7 +208,8 @@ impl JITCompiler {
                 Opcode::MakeClosure(_, _, _, _)
                 | Opcode::LoadCapture(_, _, _)
                 | Opcode::CallClosure(_, _, _, _) => {
-                    unimplemented!("Closures in JIT mode are not yet supported; use VM or AOT build");
+                    eprintln!("Legacy Cranelift JIT is deprecated for closures; use 'meridian run' (VM) or 'meridian build' (Cranelift AOT).");
+                    std::process::exit(1);
                 }
                 Opcode::Neg(dest, src, is_float) => {
                     let val = builder.use_var(Variable::new(*src));
@@ -378,26 +379,24 @@ impl JITCompiler {
                     builder.ins().return_(&[val]);
                     block_terminated = true;
                 }
-                Opcode::Borrow(_, _) => {
-                    unimplemented!("Borrow not yet supported in Cranelift backend. Requires StackSlots.");
-                }
-                Opcode::Dereference(_, _) | Opcode::DerefAssign(_, _) => {
-                    unimplemented!("Dereference not yet supported in Cranelift backend. Requires memory loads.");
-                }
-                Opcode::AsyncCall(_, _, _, _) | Opcode::Await(_, _) | Opcode::Spawn(_, _) => {
-                    unimplemented!("Async not yet supported in Cranelift backend.");
-                }
-                Opcode::MakeStruct(..) | Opcode::FieldAccess(..) | Opcode::FieldAssign(..) => {
-                    unimplemented!("Structs not yet supported in Cranelift backend (AOT Phase 2 fallback to VM Handles pending).");
-                }
-                Opcode::MakeArray(..) | Opcode::ArrayIndex(..) | Opcode::ArrayAssign(..) => {
-                    unimplemented!("Arrays not yet supported in Cranelift backend (AOT Phase 2 fallback to VM Handles pending).");
-                }
-                Opcode::MakeEnum(..) | Opcode::CheckEnum(..) | Opcode::ExtractEnum(..) => {
-                    unimplemented!("Enums not yet supported in Cranelift backend.");
-                }
-                Opcode::TryUnwrap(_, _) => {
-                    unimplemented!("TryUnwrap is not supported in Cranelift AOT MVP");
+                Opcode::Borrow(_, _)
+                | Opcode::Dereference(_, _)
+                | Opcode::DerefAssign(_, _)
+                | Opcode::AsyncCall(_, _, _, _)
+                | Opcode::Await(_, _)
+                | Opcode::Spawn(_, _)
+                | Opcode::MakeStruct(..)
+                | Opcode::FieldAccess(..)
+                | Opcode::FieldAssign(..)
+                | Opcode::MakeArray(..)
+                | Opcode::ArrayIndex(..)
+                | Opcode::ArrayAssign(..)
+                | Opcode::MakeEnum(..)
+                | Opcode::CheckEnum(..)
+                | Opcode::ExtractEnum(..)
+                | Opcode::TryUnwrap(_, _) => {
+                    eprintln!("Legacy Cranelift JIT only supports primitive arithmetic/control flow; use 'meridian run' (VM) or 'meridian build' (Cranelift AOT).");
+                    std::process::exit(1);
                 }
             }
         }

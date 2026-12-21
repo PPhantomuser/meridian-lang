@@ -2,7 +2,7 @@
   "name": "meridian-lang",
   "displayName": "Meridian Language",
   "description": "Official VS Code & Open VSX extension for the Meridian programming language (.mer) with syntax highlighting, snippets, LSP, and DAP support.",
-  "version": "0.2.1",
+  "version": "0.4.0",
   "publisher": "RAJATBHURE",
   "license": "MIT",
   "repository": {
