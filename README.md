@@ -1,118 +1,138 @@
 <div align="center">
-  <img src="meridian_logo/logo.svg" alt="Meridian Logo" width="200" />
+  <img src="meridian_logo/logo.svg" alt="Meridian Logo" width="180" />
   <h1>Meridian</h1>
-  <p><strong>A compiled-first programming language designed for both human engineers and AI agents.</strong></p>
+  <p><strong>A statically-typed, capability-sandboxed programming language designed for both human engineers and AI agents.</strong></p>
 
-  [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+  [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
   [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/PPhantomuser/meridian-lang/actions)
-  [![Version](https://img.shields.io/badge/version-v0.1.0-orange.svg)](https://github.com/PPhantomuser/meridian-lang/releases)
+  [![Version](https://img.shields.io/badge/version-v0.4.0-orange.svg)](https://github.com/PPhantomuser/meridian-lang/releases/tag/v0.4.0)
+  [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code-meridian--lang-007ACC.svg)](https://marketplace.visualstudio.com/items?itemName=RAJATBHURE.meridian-lang)
+  [![Open VSX](https://img.shields.io/badge/Open%20VSX-meridian--lang-purple.svg)](https://open-vsx.org/extension/RAJATBHURE/meridian-lang)
 
-  **[🌐 Visit Website](https://meridian-lang.vercel.app)**
+  **[Website & Docs](https://meridian-lang.vercel.app)** · **[Releases](https://github.com/PPhantomuser/meridian-lang/releases)** · **[AI Agent Skill (`SKILL.md`)](https://meridian-lang.vercel.app/skill/SKILL.md)** · **[Playbook (`AGENTS.md`)](AGENTS.md)**
 </div>
 
 ---
 
-## ⚡ Why Meridian?
+## Why Meridian?
 
-Meridian was born out of a desire for a language that combines the **ergonomics of Python** with the **memory safety guarantees of Rust**. It is a modern, statically-typed language featuring a lightning-fast tree-walking virtual machine for local development, and an AOT (Ahead-of-Time) compiler powered by Cranelift for production deployments.
+Meridian combines **Python-like ergonomics** with **static type safety, native performance, and explicit capability gating**. It ships as a single lightweight Rust toolchain with a bytecode VM (`meridian run`), a Cranelift Ahead-of-Time (AOT) native compiler (`meridian build`), and a WebAssembly backend (`--target wasm32`).
 
-### ✨ Key Features
-* **Strict Type Safety:** Catch bugs at compile time.
-* **Dual Execution Modes:** Run fast in the VM, or compile to native machine code with Cranelift.
-* **Agentic by Design:** First-class language primitives designed for AI tool-calling, with an author-side `unsafe` gating model to mark isolated side effects (Note: this is not a caller-controlled security sandbox).
-* **Predictable Memory Model:** Uses automatic reference counting (ARC) for seamless, GC-pause-free memory management.
-* **Package Registry:** Features a decentralized local-filesystem registry for publishing and importing packages. The language ships with `meridian-core` and `meridian-math` as standard library packages out-of-the-box. Future versions will include network-based registry sharing.
+### Key Features (`v0.4.0`)
+* **Strict Static Typing:** Distinct `Int` (`i64`) and `Number` (`f64`) types with explicit `as` casts, generics, `struct`/`enum`/`trait`/`impl`, exhaustive `match`, `Option`/`Result`, `?` error propagation, closures, and `&mut T` dereference assignment (`*ptr = val`).
+* **Dual Execution & `wasm32`:** Run immediately on the bytecode VM (`meridian run`), compile to native executables via Cranelift AOT (`meridian build`, with incremental `.o` build caching in `~/.meridian/cache/`), or target `--target wasm32` with bump-allocated strings and funcref closures.
+* **Default-Deny Capability Gating:** Filesystem, network, subprocess, and FFI calls require explicit `unsafe { ... }` blocks and matching runtime flags (`--allow-fs`, `--allow-net`, `--allow-run`, `--allow-ffi`, or `--allow-all`).
+* **Opt-In Contracts & Effect Annotations:** Support for `requires`/`ensures` contracts (checked in VM, AOT, and WASM) and function-level effects (`!fs`, `!net`, `!run`, `!ffi`).
+* **ARC Memory Management:** Predictable, GC-pause-free reference counting with a linear-move AOT auto-release pass for non-escaping fresh string allocations, plus `weak_new`/`weak_upgrade`/`weak_drop` and `arc_refcount` cycle-breaking helpers.
+* **AI-Agent Native Tooling:** `--ai-diagnostics` emits compact structured JSON errors (`MERxxxx` codes, spans, hints) designed for coding agents, paired with `AGENTS.md` and `SKILL.md`.
+* **Built-In Batteries & Reproducible Packages:** Recursive `json_parse` (VM + AOT parity), pure-Rust HTTP/1.1, WebSocket (`ws_handshake`), and Redis RESP2 client primitives, SQLite, crypto, regex, threads/channels, Python/C FFI, plus `Meridian.toml` and SHA-256-verified `Meridian.lock`.
+* **Full Developer Toolchain:** CLI, REPL, formatter (`fmt`), linter (`lint`), test runner (`test`), LSP server (`lsp`), DAP debugger (`dap`), Tree-sitter grammar (`tree-sitter-meridian/`), and VS Code / Open VSX extension (`vscode-meridian/`).
 
 ---
 
-## 💻 Code Example
-
-Meridian syntax is designed to be clean, readable, and highly expressive.
+## Code Example
 
 ```meridian
-import "meridian-core";
-import "meridian-math";
-
-struct Point {
-    x: Number,
-    y: Number,
+fn divide(a: Int, b: Int) -> Int requires b != 0 ensures result * b <= a {
+    return a / b;
 }
 
-impl Point {
-    fn distance(self, other: Point) -> Number {
-        let m = Math{};
-        m.pow((self.x - other.x), 2) + m.pow((self.y - other.y), 2)
-    }
+let nums = [10, 20, 30];
+let mut sum: Int = 0;
+for n in nums {
+    sum = sum + n;
 }
 
-let p1 = Point { x: 0.0, y: 0.0 };
-let p2 = Point { x: 3.0, y: 4.0 };
-print p1.distance(p2); // Calculates distance squared (25.0)
-
-let opt: Option<Number> = Option::Some(42.0);
-let val = match opt {
-    Option::Some(v) => { v }
-    Option::None => { 0.0 }
-};
+let avg = divide(sum, len(nums));
+print avg; // 20
 ```
 
 ---
 
-## 🏗️ Architecture & Crates
+## `v0.4.0` Highlights (Apple Silicon Benchmarks)
 
-The Meridian compiler is modular and written in 100% safe Rust. The core logic is split into several highly optimized crates located in the `crates/` directory:
+From the [`v0.4.0` release](https://github.com/PPhantomuser/meridian-lang/releases/tag/v0.4.0):
 
-| Component | Description |
-|-----------|-------------|
-| `crates/lexer` | Transforms raw source code into a token stream. |
-| `crates/parser` | Builds the Abstract Syntax Tree (AST) using a recursive descent parser. |
-| `crates/semantic` | Performs strict type-checking and borrow checking. |
-| `crates/ir` | Lowers the AST into Meridian Intermediate Representation (MIR). |
-| `crates/vm` | A blazing-fast stack-based Virtual Machine for interpreting MIR. |
-| `crates/backend-cranelift`| Ahead-of-Time (AOT) compiler backend for native code generation. |
-
-> **Note on Languages Panel**: Because the entire compiler toolchain is written in Rust, GitHub correctly identifies this repository as a Rust project. Once you start pushing Meridian (`.mer`) applications, those repositories will be classified as Meridian!
+* **AOT auto-release peak RSS (`500K` string-concat loop):** `18.1 MB` → `2.03 MB` (`8.5×` lower)
+* **Compile time:** `50.8 ms` (`1.86×` faster than `rustc -O`)
+* **`fib(38)`:** `195.2 ms` (`1.5×` faster than Node, `12.5×` faster than Python `3.14`)
+* **`10M f64` loop:** `40.8 ms` (`22.8×` faster than Python)
+* **AI diagnostic JSON (`--ai-diagnostics`):** `268 B` (`9.6×` smaller than `rustc`)
 
 ---
 
-## 🚀 Getting Started
+## Architecture (14 Rust Workspace Crates)
 
-### Prerequisites
-You must have the Rust toolchain installed to build the Meridian compiler.
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+The compiler toolchain lives under `crates/`:
+
+| Crate | Description |
+| :--- | :--- |
+| `crates/lexer` | Tokenizes `.mer` source code into a token stream |
+| `crates/ast` | AST nodes, types, patterns, and generic definitions |
+| `crates/parser` | Recursive-descent / Pratt parser for Meridian syntax |
+| `crates/diagnostics` | `MERxxxx` error codes, source spans, and `--ai-diagnostics` JSON output |
+| `crates/semantic` | Type checking, borrow checking, contracts, effects, and capability checks |
+| `crates/ir` | Lowers AST into Meridian register-based bytecode IR |
+| `crates/vm` | Bytecode VM powering `meridian run`, `meridian test`, `repl`, and `dap` |
+| `crates/stdlib` | VM native builtins (collections, JSON, HTTP/WS/Redis, crypto, FFI, regex, time) |
+| `crates/runtime` | C-ABI static runtime (`libmeridian_runtime.a`) for Cranelift AOT binaries |
+| `crates/backend-cranelift` | Cranelift AOT native compiler and `--target wasm32` backend |
+| `crates/fmt` | Source code formatter (`meridian fmt`) |
+| `crates/lint` | Static linter (`meridian lint`) |
+| `crates/lsp` | Language Server Protocol implementation (`meridian lsp`) |
+| `crates/cli` | `meridian` CLI (`new`, `check`, `run`, `build`, `test`, `fmt`, `lint`, `repl`, `lsp`, `dap`, `pkg`, `audit`) |
+
+### Standard Library Packages (`std/`)
+`meridian-agent` · `meridian-cli` · `meridian-core` · `meridian-ffi` · `meridian-math` · `meridian-py` · `meridian-regex` · `meridian-std` · `meridian-time` · `meridian-web`
+
+---
+
+## Getting Started
+
+### Quick Install (Prebuilt Binary)
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://meridian-lang.vercel.app/install.sh | sh
 ```
 
-### Installation
-Clone the repository and build the CLI:
-```bash
+Prebuilt binaries for Linux (`x86_64`), macOS (`arm64` / `x86_64`, binary + `.pkg`), and Windows (`x86_64`) are also available on [GitHub Releases](https://github.com/PPhantomuser/meridian-lang/releases).
+
+### Build from Source
+Requires the [Rust toolchain](https://sh.rustup.rs):
+```sh
 git clone https://github.com/PPhantomuser/meridian-lang.git
 cd meridian-lang
 cargo build --release
 ```
 
-### Running Your First Script
-Create a file called `hello.mer`:
-```meridian
-print "Hello from Meridian!";
-```
+### Run & Compile
+```sh
+# Validate with structured JSON diagnostics (for AI agents / tooling)
+cargo run -q --bin meridian -- check --ai-diagnostics examples/hello.mer
 
-Run it using the Meridian CLI:
-```bash
-cargo run --bin meridian -- run hello.mer
+# Run on the VM
+cargo run -q --bin meridian -- run examples/hello.mer
+
+# Compile to a native executable via Cranelift AOT
+cargo run -q --bin meridian -- build examples/hello.mer
+
+# Compile to WebAssembly
+cargo run -q --bin meridian -- build --target wasm32 examples/hello.mer
 ```
 
 ---
 
-## 📖 Documentation
+## Documentation & Editor Support
 
-Dive deeper into the architecture and design of Meridian by exploring the `docs/` folder:
 * [Meridian Language Guide](docs/MERIDIAN_LANGUAGE_GUIDE.md)
+* [Meridian Playbook](docs/MERIDIAN_PLAYBOOK.md)
 * [Compiler Architecture](docs/compiler-architecture.md)
-* [Memory Model](docs/runtime-memory-model.md)
+* [Runtime Memory Model](docs/runtime-memory-model.md)
+* [AI Coding Agent Playbook (`AGENTS.md`)](AGENTS.md)
+* [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [Security](SECURITY.md)
+* Editor Extension: [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=RAJATBHURE.meridian-lang) · [Open VSX](https://open-vsx.org/extension/RAJATBHURE/meridian-lang)
 
 ---
 
-<div align="center">
-  <i>Built with ❤️ for the open-source community.</i>
-</div>
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.
